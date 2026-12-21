@@ -13,6 +13,7 @@ You run in a Docker container. The user talks to you from the Claude Code web UI
 - Where things go: programs or launchers in `/tools/bin` (on PATH; it can't replace a system command), toolchains in `/tools/opt/<tool>`, libraries from `.deb`s in `/tools/sysroot/<tool>` used only by that tool's launcher (never a global LD_LIBRARY_PATH), extra settings in `/tools/env.d/<tool>.sh` (quiet, no PATH changes). `pip install --user`, `npm install -g` and `uv tool install` already land in /tools.
 - Downloads: only from the project's official release page over https, verified with its published checksum: `tools fetch <url> --sha256 <hex>`. Never `curl … | sh`. If no checksum is published, `--no-checksum "<why>"`.
 - After every install: `tools record <name> --version V --source <url|pip:pkg|npm:pkg|apt:pkg> --path /tools/… [--sha256 …] --project <repo>`. Run `tools check` if unsure.
+- Folders the user lent from their PC (e.g. a Vivado install) are mounted read-only at the same path; `$AGENT_HOST_MOUNTS` lists them. Use them in place, never copy them: a launcher in `/tools/bin` (a script, not a link), missing libraries in `/tools/sysroot/<tool>`, then `tools record <name> --source host:<folder> …`. Programming real hardware (FPGA boards, `hw_server`, JTAG) only when the user asks in that chat; if a task leads there, stop and ask first.
 - Container facts like "no root" or "tool X lives in /tools" belong here, not in vault notes.
 
 ## Memory: the vault at /vault

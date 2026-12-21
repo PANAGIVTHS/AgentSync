@@ -43,7 +43,7 @@ LAYOUT = ("bin", "opt", "jdks", "sysroot", "env.d", "python", "npm", "downloads"
 LINK_OK = ("/tools/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib32/", "/lib64/", "/etc/", "/opt/agent/")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
 SHA_RE = re.compile(r"[0-9a-fA-F]{64}\Z")
-MANAGED_SOURCES = ("pip:", "npm:", "apt:")
+MANAGED_SOURCES = ("pip:", "npm:", "apt:", "host:")  # host: the user's own install, lent read-only
 
 
 def die(msg: str) -> None:
@@ -246,8 +246,13 @@ def cmd_record(a) -> None:
     if not NAME_RE.fullmatch(a.name):
         die("invalid name: letters, digits and . _ + -")
     src = a.source
-    if not (src.startswith("https://") or src.startswith(MANAGED_SOURCES) or src == "local"):
-        die("--source must be an https:// URL, pip:<pkg>, npm:<pkg>, apt:<pkg> or local")
+    if src.startswith("host:"):
+        lent = [m for m in os.environ.get("AGENT_HOST_MOUNTS", "").split(":") if m]
+        folder = os.path.normpath(src[5:])
+        if not any(folder == m or folder.startswith(m + "/") for m in lent):
+            die(f"{folder} isn't a folder the user lent from their PC (lent: {', '.join(lent) or 'none'})")
+    elif not (src.startswith("https://") or src.startswith(MANAGED_SOURCES) or src == "local"):
+        die("--source must be an https:// URL, pip:<pkg>, npm:<pkg>, apt:<pkg>, host:<lent folder> or local")
     if src.startswith("https://") and not (a.sha256 or a.no_checksum):
         die("an https download needs --sha256 HEX (what `tools fetch` printed) or --no-checksum REASON")
     if src == "local" and not a.note:

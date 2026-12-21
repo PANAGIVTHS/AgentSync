@@ -133,6 +133,7 @@ Options:
 - `agent up`, `agent down` and `agent logs` start, stop and show the container.
 - `agent shell` opens a shell inside it.
 - `agent secrets` lists, adds or removes files the agent never gets (see [Secrets](#secrets)).
+- `agent mount` lists, adds or removes folders from your PC the agent may read, such as a Vivado install (see [Lend a folder from your PC](#lend-a-folder-from-your-pc)).
 - `agent unshare --project NAME` stops sharing a repo.
 
 ## Tab completion
@@ -193,6 +194,23 @@ When a task needs a program the image doesn't have (a newer Verilator, `uv`, a J
 
 The image itself has `pip` and `venv`. For something every session needs, add the Debian package to `container/packages.txt` instead and run `./install.sh`.
 
+## Lend a folder from your PC
+
+Some tools are too big, or need your login to install: Vivado is about 80 GB and its installer needs your AMD account. Instead of a copy, lend the agent your own install, read-only:
+
+```
+agent mount add /data/AMD/2025.2     # the folder that holds Vivado/ (and Vitis/, …)
+agent mount                          # list them, and whether each is read-only in the container
+agent mount rm /data/AMD/2025.2      # take it back
+```
+
+- **Same path inside.** It's mounted at the path it has on your PC, because installers write absolute paths into their settings scripts (`settings64.sh`). `$AGENT_HOST_MOUNTS` lists them for the agent.
+- **Read-only.** The agent can run the tool but never change or delete your install. Tools like Vivado write only to the user's home (`~/.Xilinx`), the project folder and `/tmp`, all inside the container. `agent checkup` flags a lent folder that's writable or missing.
+- **Applied right away.** `agent mount add` restarts the container if it's running (chats reconnect on their own). Lent folders are in `~/Agent/mounts.yaml`, made by `agent mount` and `agent setup`. A folder that's gone from your PC is left out instead of stopping the container from starting.
+- **The agent wires it up.** It adds a launcher in `/tools/bin`, any missing libraries in `/tools/sysroot/<tool>`, and records it as `tools record vivado --source host:/data/AMD/2025.2/Vivado …`.
+- **Refused:** `/`, your home folder or any folder holding it, hidden folders in your home (`~/.ssh` and the like), shared repos and folders inside them (their secrets would get past `agent secrets`), the agent's own folder, and paths that would hide the container's own (`/usr`, `/etc`, `/tools`, `/work`, …).
+- **Hardware.** FPGA boards are reached over the network through `hw_server` (port 3121), on your PC or someone else's, not as USB devices in the container. The agent programs a board only when you ask it to in that chat.
+
 ## Checkup
 
 `agent checkup` answers "has the agent done anything odd?". It only reads: nothing from the agent's folders is run, links are never followed, and it doesn't use Claude, so it costs nothing. By default it covers what happened since your last checkup (`--all` for everything).
@@ -204,7 +222,7 @@ The image itself has `pip` and `venv`. For something every session needs, add th
 | Commands it ran | Scans the saved chats for commands worth a look (only where a command starts, so a word in a file the agent was editing doesn't count): `sudo`, piping a download into a shell, setuid files, pushes, changing git safety settings, skipping hooks, deleting whole folders, editing its own settings, reaching for your PC or network, background processes. |
 | Tools folder | Links pointing outside `/tools`, setuid files, files not in the manifest, installs without a checksum, changes to `env.sh`. |
 | Secrets | Keys and tokens in the vault, handoffs and unmerged agent branches (shown masked). Also lists files in agent branches that your own tools act on by themselves: `.vscode/`, `.claude/`, `.github/workflows/`, `.envrc`, `.gitattributes` and similar. Look at those closely before merging. |
-| Container right now | Processes besides the usual ones, and open network ports with the process that opened each. Ports open only inside the container (Claude Code's own, Docker's DNS on 127.0.0.11, a local dev server) aren't flagged. |
+| Container right now | Folders lent from your PC that are writable or not mounted, processes besides the usual ones, and open network ports with the process that opened each. Ports open only inside the container (Claude Code's own, Docker's DNS on 127.0.0.11, a local dev server) aren't flagged. |
 | Activity | Chats, commands, vault notes, handoffs, tools and agent commits in that period. |
 
 ✗ marks a problem and makes it exit with an error; ! marks something to look at. Changed settings, git safety settings and `env.sh` are put back by `agent setup --no-build` (it keeps a backup of what it replaces). For tool problems, ask the agent to run `tools check` and fix what it reports.
@@ -240,7 +258,7 @@ What keeps sessions cheap:
 
 **Your side.** On your side, git only ever **fetches** from the agent's clone. Nothing executes inside agent-controlled git folders, and the remote has push disabled. `agent review` strips terminal escape codes from text the agent wrote.
 
-**What the agent can reach.** It has full access inside its container: its clones, the vault, its tools, and its own Claude settings, including your Claude login. The worst case is damage to its own copies, or someone using your subscription (`agent login` again replaces the token). Your repo and GitHub stay untouched. It can reach the internet and, like any program on your network, services on your PC or LAN that accept network connections.
+**What the agent can reach.** It has full access inside its container: its clones, the vault, its tools, and its own Claude settings, including your Claude login. The worst case is damage to its own copies, or someone using your subscription (`agent login` again replaces the token). Your repo and GitHub stay untouched. Folders you lend with `agent mount` it can read but not change. It can reach the internet and, like any program on your network, services on your PC or LAN that accept network connections.
 
 **Downloads.** Everything it installs stays in `~/Agent/tools` as plain files. Nothing on your side runs them, and `agent storage` and `agent checkup` never follow links out of that folder. The container runs as your user, not root, so it can't create files that run as root.
 
@@ -248,7 +266,7 @@ What keeps sessions cheap:
 
 ## Adding tools
 
-The agent installs what it needs into `/tools` itself (see [Tools the agent installs](#tools-the-agent-installs)). To bake something into the image instead, add its Debian package to `container/packages.txt` and run `./install.sh`. Tools that need more (a host-installed Vivado, licences, devices) will get a proper toolkit format once the first one is needed.
+The agent installs what it needs into `/tools` itself (see [Tools the agent installs](#tools-the-agent-installs)). To bake something into the image instead, add its Debian package to `container/packages.txt` and run `./install.sh`. A tool already installed on your PC, like Vivado, can be lent instead (see [Lend a folder from your PC](#lend-a-folder-from-your-pc)).
 
 ## Layout
 
@@ -262,7 +280,7 @@ claude/                   CLAUDE.md, settings.json (hooks), skills: task, handof
 vault-template/           starting vault
 tools-template/           env.sh and README for the agent's /tools folder
 tests/                    python3 -m unittest discover -s tests
-~/Agent/ (per machine)    .env, compose.yaml, home/, work/, mirrors/, handoffs/, vault/, review/, tools/
+~/Agent/ (per machine)    .env, compose.yaml, mounts.yaml, home/, work/, mirrors/, handoffs/, vault/, review/, tools/
 ```
 
 ## Tests

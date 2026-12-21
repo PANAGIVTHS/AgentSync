@@ -59,6 +59,22 @@ class ToolsTest(unittest.TestCase):
                                                      check=False).stderr)
         self.assertIn("--no-checksum", self.tools("fetch", "https://example.com/x", check=False).stderr)
 
+    def test_record_tool_from_a_lent_folder(self):
+        (self.root / "bin").mkdir()
+        (self.root / "bin" / "vivado").write_text("#!/bin/sh\nexec /data/AMD/2025.2/Vivado/bin/vivado \"$@\"\n")
+        args = ("record", "vivado", "--version", "2025.2", "--path", "/tools/bin/vivado")
+        out = self.tools(*args, "--source", "host:/data/AMD/2025.2/Vivado",
+                         AGENT_HOST_MOUNTS="/data/AMD/2025.2:/other").stdout
+        self.assertIn("recorded vivado", out)
+        self.assertNotIn("UNVERIFIED", out)
+        self.assertIn("ok: 1 tools", self.tools("check").stdout)
+        for lent in ("", "/data/AMD/2025.1", "/data/AMD/2025.2/Vivado/sub"):
+            r = self.tools(*args, "--source", "host:/data/AMD/2025.2/Vivado", check=False, AGENT_HOST_MOUNTS=lent)
+            self.assertIn("isn't a folder the user lent", r.stderr, lent)
+        r = self.tools(*args, "--source", "host:/data/AMD/2025.2/../../../etc", check=False,
+                       AGENT_HOST_MOUNTS="/data/AMD/2025.2")
+        self.assertIn("isn't a folder the user lent", r.stderr)
+
     def test_record_list_check_rm(self):
         tool = self.root / "opt" / "oss-cad-suite" / "bin"
         tool.mkdir(parents=True)

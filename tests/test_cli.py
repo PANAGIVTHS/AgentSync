@@ -328,6 +328,49 @@ class CliTest(unittest.TestCase):
         self.agent("unshare", "--yes")
         self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
 
+    def test_mount_lends_folders_read_only(self):
+        self.share()
+        vivado = self.s.root / "AMD" / "2025.2"
+        (vivado / "Vivado").mkdir(parents=True)
+        self.agent("setup", "--no-build", "--no-start")
+        self.assertFalse((self.agent_home / "mounts.yaml").exists())
+        self.assertIn("None", self.agent("mount").stdout)
+        self.agent("mount", "add", str(vivado))
+        text = (self.agent_home / "mounts.yaml").read_text()
+        self.assertIn(f'source: "{vivado}"', text)
+        self.assertIn(f'target: "{vivado}"', text)
+        self.assertIn("read_only: true", text)
+        self.assertIn("create_host_path: false", text)
+        self.assertIn(f'AGENT_HOST_MOUNTS: "{vivado}"', text)
+        self.assertIn(str(vivado), self.agent("mount", "list").stdout)
+        # Setup keeps it; adding twice doesn't duplicate it.
+        self.agent("mount", "add", str(vivado))
+        self.agent("setup", "--no-build", "--no-start")
+        self.assertEqual((self.agent_home / "mounts.yaml").read_text().count("type: bind"), 1)
+        # Folders that would leak secrets or hide the container's own are refused.
+        hidden = self.s.home / ".ssh"
+        hidden.mkdir()
+        for bad, why in ((self.user, "shared repo myrepo"), (self.user / "src", "shared repo myrepo"),
+                         (self.s.home, "home folder"), (hidden, "hidden folder"),
+                         (self.agent_home / "tools", "agent's own folder"), ("/usr/lib", "container's own /usr"),
+                         ("/", "whole disk"), (self.s.root / "nope", "not a folder")):
+            r = self.agent("mount", "add", str(bad), check=False)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn(why, r.stderr, bad)
+        self.assertNotIn(str(self.user), (self.agent_home / "mounts.yaml").read_text())
+        # A lent folder that disappears is left out instead of breaking the container's start.
+        other = self.s.root / "other"
+        other.mkdir()
+        self.agent("mount", "add", str(other))
+        other.rmdir()
+        out = self.agent("setup", "--no-build", "--no-start")
+        self.assertIn("missing", out.stdout + out.stderr)
+        self.assertNotIn(str(other), (self.agent_home / "mounts.yaml").read_text())
+        self.agent("mount", "rm", str(other))
+        self.agent("mount", "rm", str(vivado))
+        self.assertFalse((self.agent_home / "mounts.yaml").exists())
+        self.assertIn("not lent", self.agent("mount", "rm", str(vivado), check=False).stderr)
+
     def test_setup_without_docker(self):
         self.agent("setup", "--no-build", "--no-start")
         home = self.agent_home / "home"
