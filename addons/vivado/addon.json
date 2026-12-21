@@ -1,0 +1,17 @@
+{
+  "name": "vivado",
+  "version": "1.0.0",
+  "description": "Vivado runs: step, phase, % done, ETA, timing and warnings",
+  "run": ["status.py"],
+  "commands": {
+    "status": "where each synthesis and implementation run is, with % done and ETA",
+    "log": "the last lines of the newest run's log"
+  },
+  "default": "status",
+  "options": [
+    {"flag": "--run", "value": "name", "help": "only runs whose name or folder contains this (e.g. impl_1)"},
+    {"flag": "--all", "help": "also runs that finished more than a day ago"},
+    {"flag": "--dir", "value": "path", "help": "look in this folder instead of a shared repo"},
+    {"flag": "--lines", "value": "n", "help": "log: how many lines (default: 30)"}
+  ]
+}

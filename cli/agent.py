@@ -1614,6 +1614,16 @@ def cmd_doctor(_a) -> None:
           "re-run ./install.sh (Ubuntu may need: sudo apt install python3-venv)")
     check("shell completion installed", any(f.exists() for f in completion_targets().values()),
           "agent completion install", level="warn")
+    stale = []
+    for name, info in addons_registry().items():
+        if info.get("kind") == "official" and name in builtin_addons():
+            try:
+                if read_manifest(builtin_addons()[name])["version"] != info.get("version"):
+                    stale.append(name)
+            except Fail:
+                continue
+    if addons_registry():
+        check("official addons up to date", not stale, f"agent addon update {' '.join(stale)}", level="warn")
 
     subheading("Container")
     reachable = docker and run(["docker", "info"], check=False).returncode == 0
@@ -2666,11 +2676,16 @@ def task_names(name: str, src: Path) -> list[tuple[str, str]]:
 def complete_values(act: argparse.Action, words: list[str]) -> list[tuple[str, str, str]]:
     dest = act.dest
     if act.choices:
-        return [(str(c), "", "value") for c in act.choices]
+        return [(str(c), getattr(act, "choice_help", {}).get(c, ""), "value") for c in act.choices]
     if dest == "project":
         return [(n, i["source"], "project") for n, i in sorted(load_registry().items())]
-    if dest in ("path", "target", "home", "folders"):
+    if dest in ("path", "target", "home", "folders") or dest.startswith("opt_") and act.metavar in ("PATH", "DIR"):
         return [(":dirs", "", "")]
+    if dest == "names":  # agent addon install|update|rm
+        action = next((w for w in words[:-1] if w in ("install", "update", "rm")), "")
+        if action == "install":
+            return [(n, "official addon", "addon") for n in builtin_addons()] + [(":dirs", "", "")]
+        return [(n, "installed", "addon") for n in addons_registry()] + ([("all", "", "value")] if action == "update" else [])
     if dest in ("secret", "paths"):
         return [(":files", "", "")]
     proj = _project_for(words)
@@ -2710,7 +2725,7 @@ def complete(words: list[str]) -> list[tuple[str, str, str]]:
     found = []
     for act in parser._actions:
         if isinstance(act, argparse._SubParsersAction):
-            found += [(c.dest, c.help or "", "command") for c in act._choices_actions]
+            found += [(c.dest, (c.help or "").replace("%%", "%"), "command") for c in act._choices_actions]
             return found
     positionals = [x for x in parser._actions if not x.option_strings and x.nargs != argparse.SUPPRESS]
     if positional < len(positionals):
@@ -2925,6 +2940,354 @@ def cmd_update(a) -> None:
     os.execvp("bash", ["bash", *args])
 
 
+# ---------------------------------------------------------------- addons
+# Small programs that add commands to `agent`, e.g. `agent vivado status`. They run on this PC
+# without Claude (no tokens). Official ones ship in addons/; others come from a git URL or a
+# folder, after you approve them. Installed copies live in ~/Agent/addons/<name>, their saved
+# state in ~/Agent/addon-data/<name>. See addons/README.md for how to write one.
+
+ADDON_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}\Z")
+ADDON_OPTION = re.compile(r"--[a-z][a-z0-9-]{0,30}\Z")
+ADDON_RESERVED = {"addon", "help", "project", "watch", "new-term", "every"}
+WATCH_EVERY = 2.0
+
+
+def addons_dir() -> Path:
+    return AGENT_HOME / "addons"
+
+
+def addons_registry() -> dict:
+    try:
+        return json.loads((AGENT_HOME / "addons.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_addons_registry(data: dict) -> None:
+    f = AGENT_HOME / "addons.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, f)
+
+
+def read_manifest(folder: Path, builtins: set[str] = frozenset()) -> dict:
+    """addon.json, checked. Raises Fail with what's wrong."""
+    f = folder / "addon.json"
+    try:
+        m = json.loads(f.read_text())
+    except OSError:
+        raise Fail(f"no addon.json in {folder}")
+    except ValueError as e:
+        raise Fail(f"addon.json isn't valid JSON: {e}")
+    if not isinstance(m, dict):
+        raise Fail("addon.json must be an object")
+    name = m.get("name")
+    if not isinstance(name, str) or not ADDON_NAME.fullmatch(name):
+        raise Fail("addon name must be lowercase letters, digits and -, starting with a letter")
+    if name in builtins or name in ADDON_RESERVED:
+        raise Fail(f"an addon can't be called {name!r}: that's a built-in command")
+    for key in ("version", "description"):
+        if not isinstance(m.get(key), str) or not m[key].strip():
+            raise Fail(f"addon.json needs a {key!r}")
+    run_ = m.get("run")
+    if not (isinstance(run_, list) and run_ and all(isinstance(x, str) for x in run_)):
+        raise Fail('addon.json needs "run": the program and its arguments, e.g. ["status.py"]')
+    entry = (folder / run_[0]).resolve()
+    if not inside(entry, folder.resolve()) or not entry.is_file():
+        raise Fail(f"its program {run_[0]} isn't a file inside the addon")
+    cmds = m.get("commands", {})
+    if not isinstance(cmds, dict) or not all(isinstance(k, str) and ADDON_NAME.fullmatch(k) and isinstance(v, str)
+                                             for k, v in cmds.items()):
+        raise Fail('"commands" must map command names to one-line descriptions')
+    if m.get("default") is not None and m["default"] not in cmds:
+        raise Fail('"default" must be one of its commands')
+    opts = m.get("options", [])
+    if not isinstance(opts, list):
+        raise Fail('"options" must be a list')
+    for o in opts:
+        if not (isinstance(o, dict) and isinstance(o.get("flag"), str) and ADDON_OPTION.fullmatch(o["flag"])
+                and o["flag"][2:] not in ADDON_RESERVED and isinstance(o.get("help", ""), str)
+                and isinstance(o.get("value", ""), str)):
+            raise Fail('each option needs a "flag" like "--run" (not --project, --watch, --every or --new-term), '
+                       'a "help" and, if it takes a value, a "value" name')
+    return m
+
+
+def addon_files(folder: Path) -> list[tuple[str, int]]:
+    """Every file in an addon (not .git), with its size. Links are refused: an addon is plain files."""
+    files = []
+    for root, dirs_, names in os.walk(folder):
+        dirs_[:] = sorted(d for d in dirs_ if d != ".git")
+        for n in sorted(names + [d for d in dirs_ if (Path(root) / d).is_symlink()]):
+            p = Path(root) / n
+            rel = str(p.relative_to(folder))
+            if p.is_symlink():
+                raise Fail(f"{rel} is a link; an addon must be plain files")
+            files.append((rel, p.stat().st_size))
+    return files
+
+
+def installed_addons() -> dict[str, dict]:
+    """name -> manifest, for installed addons that are still valid."""
+    found = {}
+    for name in sorted(addons_registry()):
+        try:
+            found[name] = read_manifest(addons_dir() / name)
+        except Fail:
+            continue
+    return found
+
+
+def builtin_addons() -> dict[str, Path]:
+    base = REPO / "addons"
+    return {p.name: p for p in sorted(base.iterdir()) if (p / "addon.json").is_file()} if base.is_dir() else {}
+
+
+def builtin_commands() -> set[str]:
+    p = build_parser(with_addons=False)
+    subs = [x for x in p._actions if isinstance(x, argparse._SubParsersAction)]
+    return set(subs[0].choices) if subs else set()
+
+
+def fetch_addon(source: str, ref: str | None, into: Path) -> tuple[Path, str, str]:
+    """Puts the addon's files in `into`. Returns (folder, kind, commit)."""
+    if source in builtin_addons():
+        shutil.copytree(builtin_addons()[source], into / "addon", symlinks=True)
+        return into / "addon", "official", ""
+    local = Path(source).expanduser()
+    if local.is_dir() and not re.match(r"[a-z+]+://|git@", source):
+        if (local / ".git").exists():
+            source = str(local.resolve())
+        else:
+            if ref:
+                raise Fail("--ref only works for a git repo")
+            shutil.copytree(local, into / "addon", symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            return into / "addon", "folder", ""
+    elif not re.match(r"(https://|ssh://|git@)", source):
+        official = ", ".join(builtin_addons()) or "none"
+        raise Fail(f"{source!r} isn't an official addon ({official}), a folder or a git URL (https:// or git@)")
+    dest = into / "addon"
+    p = run(["git", "clone", "--quiet", *([] if ref else ["--depth", "1"]), "--", source, dest], check=False)
+    if p.returncode:
+        raise Fail(f"couldn't clone {source}: {(p.stderr or '').strip()[-300:]}")
+    if ref:
+        p = run(["git", "-C", dest, "checkout", "--quiet", "--detach", ref], check=False)
+        if p.returncode:
+            raise Fail(f"no {ref!r} in {source}")
+    commit = run(["git", "-C", dest, "rev-parse", "HEAD"]).stdout.strip()
+    shutil.rmtree(dest / ".git")
+    return dest, "git", commit
+
+
+def show_addon(m: dict, source: str, kind: str, commit: str, files: list[tuple[str, int]]) -> None:
+    heading(f"Addon {m['name']} {m['version']}")
+    emit(Text(m["description"])) if OUT else print(m["description"])
+    rows = [["Source", source if kind != "official" else "AgentSync (official)"]]
+    if commit:
+        rows.append(["Commit", commit[:12]])
+    rows.append(["Runs", " ".join(m["run"])])
+    if m.get("commands"):
+        rows.append(["Commands", ", ".join(m["commands"])])
+    rows.append(["Files", f"{len(files)} ({human(sum(s for _, s in files))})"])
+    table(["", ""], rows)
+    for rel, size in files[:25]:
+        note(f"  {rel}  {human(size)}")
+    if len(files) > 25:
+        note(f"  … and {len(files) - 25} more")
+
+
+def install_addon(source: str, ref: str | None, yes: bool, expect: str | None = None) -> None:
+    with tempfile.TemporaryDirectory(prefix="agent-addon-") as tmp:
+        folder, kind, commit = fetch_addon(source, ref, Path(tmp))
+        files = addon_files(folder)
+        m = read_manifest(folder, builtin_commands())
+        if expect and m["name"] != expect:
+            raise Fail(f"{source} now holds an addon called {m['name']!r}, not {expect!r}")
+        reg = addons_registry()
+        old = reg.get(m["name"])
+        if old and old.get("source") != source and not expect:
+            raise Fail(f"an addon called {m['name']} is already installed from {old['source']}. "
+                       f"Remove it first: agent addon rm {m['name']}")
+        show_addon(m, source, kind, commit, files)
+        if kind != "official":
+            warn("An addon runs on this PC as you, with your files and network. Install only ones you trust.")
+        if not yes:
+            if not interactive():
+                raise Fail("add --yes to install without asking")
+            if not confirm(f"{'Update' if old else 'Install'} {m['name']}?"):
+                say("Cancelled.", "muted")
+                return
+        target = addons_dir() / m["name"]
+        addons_dir().mkdir(parents=True, exist_ok=True)
+        staged = addons_dir() / f".{m['name']}.new"
+        shutil.rmtree(staged, ignore_errors=True)
+        shutil.copytree(folder, staged, symlinks=True)
+        shutil.rmtree(target, ignore_errors=True)
+        os.replace(staged, target)
+        reg = addons_registry()
+        reg[m["name"]] = {"source": source, "kind": kind, "commit": commit, "ref": ref or "",
+                          "version": m["version"], "installed": time.strftime("%Y-%m-%d %H:%M")}
+        save_addons_registry(reg)
+        ok(f"{'updated' if old else 'installed'} {m['name']} {m['version']}: run `agent {m['name']} --help`")
+
+
+def cmd_addon(a) -> None:
+    reg = addons_registry()
+    if a.action == "list":
+        heading("Addons")
+        rows = []
+        for name, info in sorted(reg.items()):
+            try:
+                m = read_manifest(addons_dir() / name)
+                state = (m["description"], "")
+            except Fail as e:
+                m, state = {"version": info.get("version", "?")}, (f"broken: {e}", "bad")
+            src = "official" if info.get("kind") == "official" else info.get("source", "")
+            rows.append([name, m["version"], src, state])
+        if rows:
+            table(["Addon", "Version", "From", "What"], rows)
+        else:
+            note("None installed.")
+        more = [n for n in builtin_addons() if n not in reg]
+        if more:
+            hint("Official, not installed", "agent addon install " + " | ".join(more))
+        return
+    if not a.names:
+        raise Fail(f"say which: agent addon {a.action} NAME")
+    if a.action == "install":
+        if len(a.names) > 1 and a.ref:
+            raise Fail("--ref works with one addon at a time")
+        for source in a.names:
+            install_addon(source, a.ref, a.yes)
+    elif a.action == "update":
+        names = list(reg) if a.names == ["all"] else a.names
+        for name in names:
+            if name not in reg:
+                raise Fail(f"{name} isn't installed (see: agent addon list)")
+            info = reg[name]
+            install_addon(name if info.get("kind") == "official" else info["source"],
+                          a.ref or info.get("ref") or None, a.yes, expect=name)
+    elif a.action == "rm":
+        for name in a.names:
+            if name not in reg:
+                raise Fail(f"{name} isn't installed (see: agent addon list)")
+            shutil.rmtree(addons_dir() / name, ignore_errors=True)
+            reg.pop(name)
+            save_addons_registry(reg)
+            data = AGENT_HOME / "addon-data" / name
+            ok(f"removed {name}" + (f" (its saved data stays in {tilde(data)})" if data.exists() else ""))
+
+
+def addon_parser(sub, m: dict) -> None:
+    cmds = m.get("commands", {})
+    pct = lambda t: t.replace("%", "%%")  # argparse formats help strings with %
+    s = sub.add_parser(m["name"], help=pct(f"{m['description']}  [addon]"), description=m["description"])
+    if cmds:
+        act = s.add_argument("command", nargs="?", choices=list(cmds), default=m.get("default"),
+                       help=pct("; ".join(f"{k}: {v}" for k, v in cmds.items())
+                                + (f" (default: {m['default']})" if m.get("default") else "")))
+        act.choice_help = cmds  # for Tab completion
+    for o in m.get("options", []):
+        if o.get("value"):
+            s.add_argument(o["flag"], metavar=o["value"].upper(), dest=f"opt_{o['flag'][2:]}", help=pct(o.get("help", "")))
+        else:
+            s.add_argument(o["flag"], action="store_true", dest=f"opt_{o['flag'][2:]}", help=pct(o.get("help", "")))
+    s.add_argument("--project", help="shared repo name (default: the repo you're in)")
+    s.add_argument("--watch", action="store_true", help="keep it on screen, refreshed live (Ctrl-C to stop)")
+    s.add_argument("--every", type=float, default=WATCH_EVERY, metavar="SEC", help="with --watch: seconds between refreshes")
+    s.add_argument("--new-term", action="store_true", help="open it, live, in a new terminal window")
+    s.set_defaults(fn=cmd_run_addon, addon=m["name"])
+
+
+TERMINALS = (("gnome-terminal", ["--"]), ("konsole", ["-e"]), ("kitty", []), ("alacritty", ["-e"]),
+             ("wezterm", ["start", "--"]), ("xfce4-terminal", ["-x"]), ("tilix", ["-e"]),
+             ("x-terminal-emulator", ["-e"]), ("xterm", ["-e"]))
+
+
+def new_terminal(argv: list[str]) -> None:
+    own = os.environ.get("TERMINAL", "")
+    for prog, pre in ([(own, ["-e"])] if own else []) + list(TERMINALS):
+        path = shutil.which(prog)
+        if path:
+            subprocess.Popen([path, *pre, *argv], start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ok(f"opened in a new {Path(prog).name} window")
+            return
+    raise Fail("no terminal program found. Set TERMINAL to yours (e.g. export TERMINAL=gnome-terminal)")
+
+
+def addon_project(name: str | None) -> dict[str, str]:
+    """Which shared repo the addon works on, as environment variables (none outside a repo)."""
+    try:
+        proj, src = resolve_project(name)
+    except Fail:
+        if name:
+            raise
+        return {}
+    return {"AGENT_PROJECT": proj, "AGENT_PROJECT_DESKTOP": str(src), "AGENT_PROJECT_AGENT": str(work_of(proj))}
+
+
+def cmd_run_addon(a) -> None:
+    m = read_manifest(addons_dir() / a.addon)
+    folder = addons_dir() / a.addon
+    args = [a.command] if getattr(a, "command", None) else []
+    for o in m.get("options", []):
+        v = getattr(a, f"opt_{o['flag'][2:]}", None)
+        if v not in (None, False):
+            args += [o["flag"]] + ([str(v)] if o.get("value") else [])
+    env = {**clean_env(), **addon_project(a.project), "AGENT_HOME": str(AGENT_HOME), "AGENT_ADDON_DIR": str(folder),
+           "AGENT_ADDON_DATA": str(AGENT_HOME / "addon-data" / a.addon), "AGENT_PYTHON": sys.executable}
+    if a.new_term:
+        me = [sys.executable, str(Path(__file__).resolve()), a.addon, *args, "--watch", "--every", str(a.every)]
+        if env.get("AGENT_PROJECT"):
+            me += ["--project", env["AGENT_PROJECT"]]
+        close_box()
+        return new_terminal(me)
+    (AGENT_HOME / "addon-data" / a.addon).mkdir(parents=True, exist_ok=True)
+    prog = m["run"]
+    cmd = ([sys.executable] if prog[0].endswith(".py") else []) + [str(folder / prog[0]), *prog[1:], *args]
+    close_box()
+    if not a.watch:
+        env["AGENT_ADDON_COLUMNS"] = str(shutil.get_terminal_size().columns)
+        sys.exit(subprocess.run(cmd, env=env).returncode)
+    watch(cmd, env, max(0.5, a.every))
+
+
+def watch(cmd: list[str], env: dict, every: float) -> None:
+    """Re-runs the addon and redraws its output in place until Ctrl-C."""
+    tty = sys.stdout.isatty()
+    if tty:
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")  # the terminal's second screen, cursor hidden
+    try:
+        while True:
+            size = shutil.get_terminal_size()
+            env = {**env, "AGENT_ADDON_COLUMNS": str(size.columns), "AGENT_ADDON_WATCH": "1"}
+            if tty:
+                env["AGENT_ADDON_COLOR"] = "1"
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
+            lines = (p.stdout + (p.stderr if p.returncode else "")).rstrip("\n").split("\n")
+            footer = time.strftime("%H:%M:%S") + f"  refreshing every {every:g} s · Ctrl-C to stop"
+            if tty:
+                lines = lines[:max(1, size.lines - 2)]
+                sys.stdout.write("\x1b[H" + "".join(l + "\x1b[K\n" for l in lines)
+                                 + f"\x1b[K\n\x1b[2m{footer}\x1b[0m\x1b[J")
+            else:
+                sys.stdout.write("\n".join(lines) + f"\n{footer}\n\n")
+            sys.stdout.flush()
+            time.sleep(every)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    finally:
+        if tty:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:  # e.g. piped into head: stop quietly
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 # ---------------------------------------------------------------- help
 # argparse's help and errors, drawn in the same boxes as everything else.
 
@@ -2932,7 +3295,7 @@ COMMAND_GROUPS = (
     ("Daily", ("pull", "review", "merge", "push")),
     ("Repos", ("share", "secrets", "unshare", "list")),
     ("Container", ("up", "down", "restart", "logs", "attach", "shell", "login", "mount")),
-    ("This machine", ("setup", "update", "doctor", "checkup", "storage", "completion")),
+    ("This machine", ("setup", "update", "doctor", "checkup", "storage", "completion", "addon")),
 )
 
 
@@ -2995,7 +3358,8 @@ def render_help(p: argparse.ArgumentParser) -> None:
     subs = [x for x in p._actions if isinstance(x, argparse._SubParsersAction)]
     if subs:
         choices = {c.dest: c for c in subs[0]._choices_actions}
-        groups = COMMAND_GROUPS if p.prog == "agent" else (("Commands", tuple(choices)),)
+        groups = (COMMAND_GROUPS + (("Addons", tuple(installed_addons())),) if p.prog == "agent"
+                  else (("Commands", tuple(choices)),))
         listed = set()
         for title, names in groups:
             acts = [choices[n] for n in names if n in choices]
@@ -3035,7 +3399,7 @@ Disk space: `agent storage`.  Tab completion: `agent completion install`.  New v
 """
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(with_addons: bool = True) -> argparse.ArgumentParser:
     ap = AgentParser(prog="agent", description="Host CLI for the Claude Code agent container.",
                      epilog=EPILOG, formatter_class=HELP_FORMAT)
     ap._positionals.title = "Commands"
@@ -3131,6 +3495,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("folders", nargs="*", metavar="PATH", help="folders on this PC (Tab completes)")
     s.set_defaults(fn=cmd_mount)
 
+    s = sub.add_parser("addon", help="commands added by addons: list, install, update or rm them")
+    s.add_argument("action", nargs="?", choices=["list", "install", "update", "rm"], default="list",
+                   help="list (default), install, update or rm")
+    s.add_argument("names", nargs="*", metavar="NAME",
+                   help="install: an official addon's name, a git URL or a folder; update: names or all; rm: names")
+    s.add_argument("--ref", help="install or update: a git branch, tag or commit (default: the newest)")
+    s.add_argument("--yes", action="store_true", help="don't ask before installing")
+    s.set_defaults(fn=cmd_addon)
+
     s = sub.add_parser("unshare", help="stop sharing a repo and delete the agent's copy")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.set_defaults(fn=cmd_unshare)
@@ -3164,6 +3537,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="install: for your shell ($SHELL); or print the script for one shell")
     s.add_argument("--shell", choices=["bash", "zsh", "fish"], help="with install: this shell instead of $SHELL")
     s.set_defaults(fn=cmd_completion)
+    if with_addons:
+        taken = set(sub.choices)
+        for name, m in installed_addons().items():
+            if name not in taken:
+                addon_parser(sub, m)
     return ap
 
 

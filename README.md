@@ -134,6 +134,7 @@ Options:
 - `agent shell` opens a shell inside it.
 - `agent secrets` lists, adds or removes files the agent never gets (see [Secrets](#secrets)).
 - `agent mount` lists, adds or removes folders from your PC the agent may read, such as a Vivado install (see [Lend a folder from your PC](#lend-a-folder-from-your-pc)).
+- `agent addon` lists, installs, updates or removes addons: extra commands such as `agent vivado` (see [Addons](#addons)).
 - `agent unshare --project NAME` stops sharing a repo.
 
 ## Tab completion
@@ -211,6 +212,20 @@ agent mount rm /data/AMD/2025.2      # take it back
 - **Refused:** `/`, your home folder or any folder holding it, hidden folders in your home (`~/.ssh` and the like), shared repos and folders inside them (their secrets would get past `agent secrets`), the agent's own folder, and paths that would hide the container's own (`/usr`, `/etc`, `/tools`, `/work`, …).
 - **Hardware.** FPGA boards are reached over the network through `hw_server` (port 3121), on your PC or someone else's, not as USB devices in the container. The agent programs a board only when you ask it to in that chat.
 
+## Addons
+
+Addons are extra commands for things you check often, like `agent vivado`. They run on your PC without Claude, so they cost no tokens. Official ones ship in `addons/`; others install from a git URL or a folder, after showing you their files. How to write one: [addons/README.md](addons/README.md).
+
+```
+agent addon install vivado
+agent vivado                     # runs in the repo you're in: your copy and the agent's
+agent vivado --watch             # live, until Ctrl-C
+agent vivado --new-term          # live, in its own terminal window
+agent vivado log --run impl_1    # the last lines of that run's log
+```
+
+**`agent vivado`** shows each synthesis and implementation run: its steps (✓ link ✓ opt ▶ place · route · bitstream), the current phase, elapsed time, % done and an ETA, WNS/WHS once routing reports them, and error and warning counts. It reads what any Vivado run leaves on disk (`runme.log`, the step markers, `vivado.log`), so GUI, Tcl script, project and non-project runs all work. The first run of something shows a rough `~%` and no ETA. After it finishes once, the addon knows how long each step took and estimates from that. Runs that finished more than a day ago are hidden (`--all` shows them). A run on your PC whose Vivado has exited shows as stopped. One with no new output for 30 minutes is flagged.
+
 ## Checkup
 
 `agent checkup` answers "has the agent done anything odd?". It only reads: nothing from the agent's folders is run, links are never followed, and it doesn't use Claude, so it costs nothing. By default it covers what happened since your last checkup (`--all` for everything).
@@ -279,8 +294,9 @@ container/githooks/       pre-commit: commits only on agent/* branches
 claude/                   CLAUDE.md, settings.json (hooks), skills: task, handoff, status, vault
 vault-template/           starting vault
 tools-template/           env.sh and README for the agent's /tools folder
+addons/                   official addons (vivado) and how to write one
 tests/                    python3 -m unittest discover -s tests
-~/Agent/ (per machine)    .env, compose.yaml, mounts.yaml, home/, work/, mirrors/, handoffs/, vault/, review/, tools/
+~/Agent/ (per machine)    .env, compose.yaml, mounts.yaml, addons.json, addons/, addon-data/, home/, work/, mirrors/, handoffs/, vault/, review/, tools/
 ```
 
 ## Tests
