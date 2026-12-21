@@ -55,6 +55,7 @@ The program gets the command, then the options the user gave, as arguments: `hel
 | `AGENT_PROJECT` | the shared repo's name (unset outside one) |
 | `AGENT_PROJECT_DESKTOP` | your copy of it |
 | `AGENT_PROJECT_AGENT` | the agent's copy (`~/Agent/work/<name>`) |
+| `AGENT_SCRATCH` | the agent's other folders in `~/Agent/work` (scratch copies it builds in, not shared repos), `:`-separated |
 | `AGENT_ADDON_DATA` | a folder to keep state in (`~/Agent/addon-data/<name>`), kept across updates |
 | `AGENT_ADDON_DIR` | the addon's own folder |
 | `AGENT_ADDON_COLUMNS` | terminal width |

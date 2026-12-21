@@ -3225,7 +3225,12 @@ def addon_project(name: str | None) -> dict[str, str]:
         if name:
             raise
         return {}
-    return {"AGENT_PROJECT": proj, "AGENT_PROJECT_DESKTOP": str(src), "AGENT_PROJECT_AGENT": str(work_of(proj))}
+    shared = set(load_registry())
+    work = AGENT_HOME / "work"
+    scratch = sorted(str(p) for p in work.iterdir() if p.name not in shared and not p.name.startswith(".")
+                     and p.is_dir() and not p.is_symlink()) if work.is_dir() else []
+    return {"AGENT_PROJECT": proj, "AGENT_PROJECT_DESKTOP": str(src), "AGENT_PROJECT_AGENT": str(work_of(proj)),
+            "AGENT_SCRATCH": os.pathsep.join(scratch)}
 
 
 def cmd_run_addon(a) -> None:

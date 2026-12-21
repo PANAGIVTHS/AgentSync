@@ -89,7 +89,7 @@ class VivadoStatusTest(unittest.TestCase):
         self.assertIn("✓ done", out)
         self.assertIn("WNS -0.250 ns", out)
         history = json.loads((self.data / "history.json").read_text())
-        self.assertEqual(history[f"{self.proj}:build/demo.runs/impl_1"]["steps"]["place_design"], 20)
+        self.assertEqual(history["demo/impl_1"]["steps"]["place_design"], 20)
         # The next run of impl_1 gets a real percentage and an ETA.
         for f in self.proj.glob("build/demo.runs/impl_1/.*.rst"):
             f.unlink()
@@ -141,6 +141,72 @@ class VivadoStatusTest(unittest.TestCase):
         self.assertNotIn("x.runs", out)
         log = self.status("log", "--lines", "3")
         self.assertNotIn("\x1b", log)
+
+    def synth_run(self, project, name, state, ago, session="Mon Dec 21 19:00:00 2026"):
+        """An out-of-context or top-level synthesis run of a block design project."""
+        d = project / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "top.tcl").write_text("synth_design -top top\n")
+        log = HEADER.replace("Mon Dec 21 19:34:21 2026", session) + "Command: synth_design -top top\nStart RTL Elaboration\n"
+        if state == "done":
+            log += "synth_design completed successfully\nINFO: [Common 17-206] Exiting Vivado at x...\n"
+        (d / "runme.log").write_text(log)
+        (d / ".Vivado_Synthesis.queue.rst").write_text("")
+        now = time.time()
+        if state in ("running", "done"):
+            (d / ".vivado.begin.rst").write_text('<Process Host="another-machine" Pid="1"/>')
+            os.utime(d / ".vivado.begin.rst", (now - ago, now - ago))
+        if state == "done":
+            (d / ".vivado.end.rst").write_text("")
+            os.utime(d / ".vivado.end.rst", (now - ago + 60, now - ago + 60))
+        return d
+
+    def test_block_design_build_is_one_group(self):
+        runs = self.proj / "build" / "sys" / "sys.runs"
+        for i in range(6):
+            self.synth_run(runs, f"design_1_ip{i}_synth_1", "done" if i < 3 else "running", 300, f"s{i}")
+        self.synth_run(runs, "synth_1", "queued", 0)
+        # A build tool's archived copies of the same runs (in a hidden folder) aren't counted again,
+        # and its own sessions that only create projects or launch runs aren't shown.
+        archive = self.proj / "build" / "sys" / ".tool" / "logs" / "synthesis"
+        self.synth_run(archive, "design_1_ip0_synth_1", "done", 300, "s0")
+        (self.proj / "build" / "sys" / "create.log").write_text(HEADER + "Command: create_project x\n")
+        out = self.status()
+        self.assertIn("build/sys/sys.runs", out)
+        self.assertIn("3 running  1 queued  3 done", out)
+        self.assertIn("▶ design_1_ip4_synth_1", out)
+        self.assertIn("1 queued: synth_1", out)
+        self.assertIn("3 done: design_1_ip", out)
+        self.assertIn("(ETA after one full build)", out)
+        self.assertNotIn(".tool", out)
+        self.assertNotIn("create.log", out)
+        self.assertEqual(out.count("● running"), 1)  # only the run shown in full
+
+    def test_build_eta_comes_from_earlier_builds_of_the_same_project(self):
+        # A finished build in one copy of the repo, quiet for longer than SETTLE ...
+        old = self.s.root / "copy" / "build" / "sys.runs"
+        for name in ("design_1_ip0_synth_1", "synth_1"):
+            self.synth_run(old, name, "done", 3600)
+        d = old / "impl_1"
+        self.run_dir(log=impl_log("all"), done=("init_design", "opt_design", "place_design", "route_design",
+                                                "write_bitstream"), end=True, ago=3000)
+        os.rename(self.proj / "build" / "demo.runs" / "impl_1", d)
+        os.utime(d / ".vivado.end.rst", (time.time() - 2900, time.time() - 2900))
+        self.status_in(self.s.root / "copy")
+        flows = json.loads((self.data / "history.json").read_text())["flows"]["sys"]
+        self.assertEqual(flows[0]["runs"], ["design_1_ip0_synth_1", "impl_1", "synth_1"])
+        # ... gives a build of the same project elsewhere a real ETA, and the gap before impl_1 isn't the end.
+        new = self.proj / "build" / "sys.runs"
+        self.synth_run(new, "design_1_ip0_synth_1", "done", 200)
+        self.synth_run(new, "synth_1", "done", 100)
+        out = self.status()
+        self.assertIn("next: impl_1", out)
+        self.assertRegex(out, r" \d+%  elapsed [\d:]+  ETA ~\d+:\d\d")
+        self.assertEqual(len(json.loads((self.data / "history.json").read_text())["flows"]["sys"]), 1)
+
+    def status_in(self, folder):
+        return self.s.run("python3", STATUS, "--dir", folder, AGENT_ADDON_DATA=str(self.data),
+                          AGENT_ADDON_COLUMNS="100", AGENT_ADDON_COLOR="0").stdout
 
     def test_nothing_found(self):
         self.proj.mkdir()
@@ -212,6 +278,11 @@ class AddonCliTest(unittest.TestCase):
         self.assertEqual(env["AGENT_PROJECT_DESKTOP"], str(self.user))
         self.assertEqual(env["AGENT_PROJECT_AGENT"], str(self.home / "work" / "myrepo"))
         self.assertEqual(env["AGENT_ADDON_DATA"], str(self.home / "addon-data" / "hello"))
+        self.assertEqual(env["AGENT_SCRATCH"], "")
+        (self.home / "work" / "area-builds").mkdir()
+        (self.home / "work" / ".hidden").mkdir()
+        self.assertEqual(json.loads(self.agent("hello", "env").stdout)["AGENT_SCRATCH"],
+                         str(self.home / "work" / "area-builds"))
         self.assertEqual(env["cwd"], str(self.user))
         self.assertIn("unrecognized arguments", self.agent("hello", "--nope", check=False).stderr)
         self.assertIn("hello\tprint a greeting", self.agent("__complete", "bash", "hello", "g").stdout.replace("greet\t", "hello\t"))
