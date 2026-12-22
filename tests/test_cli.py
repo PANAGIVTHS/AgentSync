@@ -390,7 +390,11 @@ class CliTest(unittest.TestCase):
         self.agent("setup", "--no-build", "--no-start")
         self.assertIn("kept", (tools / "manifest.json").read_text())
         # `agent` alone works without Rich too.
-        self.assertIn("agent checkup", self.agent().stdout)
+        welcome = self.agent().stdout
+        for cmd in ("checkup", "board", "mount", "addon"):
+            self.assertRegex(welcome, rf"\n  {cmd} +\S")
+        self.assertIn("Addons", welcome)
+        self.assertIn("agent addon install", welcome)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 import unittest
 
@@ -111,6 +112,21 @@ class BoardTest(unittest.TestCase):
         # The agent can't take a card twice, or work outside a task branch.
         self.agent("board", "add", "one")
         self.assertIn("not on a task branch", self.board("progress", "x", check=False).stderr)
+
+    def test_themed_output(self):
+        self.agent("board", "add", "themed idea")
+        rich = {"AGENT_PLAIN": "0", "PYTHONPATH": os.pathsep.join(p for p in sys.path if "site-packages" in p)}
+        wide = self.agent("board", COLUMNS="130", **rich).stdout
+        if "╭" not in wide:
+            self.skipTest("Rich isn't installed")
+        self.assertIn("✻ Board · myrepo", wide)
+        self.assertRegex(wide, r"│ Ideas  1 +│ Working +│ Waiting for you +│ Review +│ Done \(7 days\)")
+        self.assertIn("#1 themed idea", wide)
+        narrow = self.agent("board", COLUMNS="70", **rich).stdout
+        self.assertIn("● Ideas", narrow)
+        self.assertTrue(all(len(line) <= 70 for line in narrow.splitlines()))
+        watched = self.agent("board", AGENT_ADDON_COLOR="1", AGENT_ADDON_COLUMNS="120", **rich).stdout
+        self.assertIn("\x1b[", watched)  # --watch keeps the colours though output is captured
 
     def test_watch_and_new_terminal(self):
         self.agent("board", "add", "watch me")

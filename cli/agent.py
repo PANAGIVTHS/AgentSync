@@ -97,7 +97,11 @@ try:
     THEME = Theme({"ok": "bold #4EBA65", "warn": "bold #FFC107", "bad": "bold #FF6B80", "head": f"bold {CLAUDE}",
                    "claude": CLAUDE, "muted": "#999999", "name": "bold #4EBA65", "path": "#B1B9F9",
                    "sha": "#FFC107", "cmd": f"bold {CLAUDE}", "frame": CLAUDE})
-    OUT = Console(highlight=False, theme=THEME)
+    if os.environ.get("AGENT_ADDON_COLOR") == "1":  # redrawn by --watch: output is captured, keep the look
+        OUT = Console(highlight=False, theme=THEME, force_terminal=True,
+                      width=int(os.environ.get("AGENT_ADDON_COLUMNS") or 100))
+    else:
+        OUT = Console(highlight=False, theme=THEME)
     ERR = Console(stderr=True, highlight=False, theme=THEME)
 except ImportError:
     OUT = ERR = None
@@ -3393,101 +3397,136 @@ def board_ago(t: float) -> str:
     return "now"
 
 
-def board_cards(cols: dict, paint) -> dict[str, list[list[str]]]:
-    """Each column as cards, each card as lines (the first is its title)."""
+def board_cards(cols: dict) -> dict[str, list[list[list[tuple[str, str]]]]]:
+    """Each column as cards; a card is lines; a line is (text, style) pieces. Shared by both outputs."""
     def title(item):
         card = item["card"]
         return (f"#{card['id']} " if card.get("id") else "") + sanitize(card["title"] or item.get("task", ""))
+
+    def ago(t):
+        when = board_ago(t)
+        return "just now" if when == "now" else f"{when} ago"
     out_ = {k: [] for k in cols}
     for item in cols["ideas"]:
         c = item["card"]
-        out_["ideas"].append([paint("· ", "muted") + title(item)] + ([paint(sanitize(c["note"]), "muted")] if c["note"] else []))
+        out_["ideas"].append([[("· ", "muted"), (title(item), "")]] + ([[(sanitize(c["note"]), "muted")]] if c["note"] else []))
     for item in cols["working"]:
         c = item["card"]
-        mark = paint("● ", "warn") if item["live"] else paint("○ ", "muted")
-        when = board_ago(item["since"])
-        state = ("working, active " + ("just now" if when == "now" else f"{when} ago")) if item["live"] \
-            else f"paused for {when}" if when != "now" else "paused"
-        out_["working"].append([mark + title(item)] + ([sanitize(c["progress"])] if c["progress"] else [])
-                               + [paint(state, "muted")])
+        state = f"working · active {ago(item['since'])}" if item["live"] else \
+            f"paused {ago(item['since'])}" if board_ago(item["since"]) != "now" else "paused"
+        out_["working"].append([[("● ", "warn") if item["live"] else ("○ ", "muted"), (title(item), "bold")]]
+                               + ([[(sanitize(c["progress"]), "")]] if c["progress"] else []) + [[(state, "muted")]])
     for item in cols["waiting"]:
-        out_["waiting"].append([paint("? ", "bad") + title(item), "WRAP:" + sanitize(item["card"]["waiting"])])
+        out_["waiting"].append([[("? ", "bad"), (title(item), "bold")], [("WRAP", ""), (sanitize(item["card"]["waiting"]), "")]])
     for item in cols["review"]:
         state = item["state"]
         if state.startswith("staged"):
-            out_["review"].append([paint("· ", "ok") + title(item), paint("staged: commit to finish", "muted")])
+            lines = [[("staged: commit to finish", "muted")]]
         else:
-            out_["review"].append([paint("· ", "ok") + title(item), paint(state.replace(" new since merge", " new since your merge") if "since" in state
-                                         else f"{state} commit{'s' * (not state.startswith('1 '))}", "muted"),
-                                   paint(f"agent review {item['task']}", "muted")])
+            what = state.replace(" new since merge", " new since your merge") if "since" in state \
+                else f"{state} commit{'s' * (not state.startswith('1 '))}"
+            lines = [[(what, "muted")], [(f"agent review {item['task']}", "cmd")]]
+        out_["review"].append([[("· ", "ok"), (title(item), "bold")]] + lines)
     for item in cols["done"]:
-        when = board_ago(item["tip"])
-        out_["done"].append([paint("✓ ", "ok") + title(item), paint("just now" if when == "now" else f"{when} ago", "muted")])
+        out_["done"].append([[("✓ ", "ok"), (title(item), "")], [(ago(item["tip"]), "muted")]])
     return out_
 
 
 BOARD_TITLES = (("ideas", "Ideas"), ("working", "Working"), ("waiting", "Waiting for you"), ("review", "Review"),
                 ("done", "Done (7 days)"))
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def board_render(name: str, cols: dict, width: int, color: bool) -> list[str]:
-    styles = {"head": "1;38;2;217;119;87", "muted": "38;2;153;153;153", "warn": "1;38;2;255;193;7",
-              "bad": "1;38;2;255;107;128", "ok": "1;38;2;78;186;101", "bold": "1"}
-    paint = (lambda t, st: f"\x1b[{styles[st]}m{t}\x1b[0m" if t else t) if color else (lambda t, st: t)
-    vis = lambda t: len(ANSI_RE.sub("", t))
+def board_summary(cols: dict) -> str:
+    return "  ".join(f"{label.split(' (')[0].lower()} {len(cols[k])}" for k, label in BOARD_TITLES if cols[k])
+
+
+def board_rich(name: str, cols: dict, width: int) -> None:
+    """The board in the CLI's own look: a box per repo, the columns as a table (stacked when narrow)."""
+    cards = board_cards(cols)
+
+    def line_text(line):
+        return Text.assemble(*[(t, st) for t, st in line if t != "WRAP"])
+    heading(f"Board · {name}")
+    width = OUT.width
+    if width >= 100:
+        t = Table(box=box.ROUNDED, header_style="bold", border_style="muted", width=width - 4, padding=(0, 1))
+        for key, label in BOARD_TITLES:
+            t.add_column(Text.assemble((label, "bold"), (f"  {len(cols[key])}" if cols[key] else "", "muted")),
+                         ratio=1, overflow="fold", vertical="top")
+        cells = []
+        for key, _ in BOARD_TITLES:
+            parts = []
+            for i, card in enumerate(cards[key]):
+                if i:
+                    parts.append(Text(""))
+                parts += [line_text(ln) for ln in card]
+            cells.append(Group(*parts) if parts else Text("–", "muted"))
+        t.add_row(*cells)
+        emit(t)
+    else:
+        emit(Text(board_summary(cols), "muted"))
+        for key, label in BOARD_TITLES:
+            if not cards[key]:
+                continue
+            subheading(label)
+            for card in cards[key]:
+                emit(hang(Text("  "), line_text(card[0])))
+                for ln in card[1:]:
+                    emit(hang(Text("    "), line_text(ln)))
+    close_box()
+
+
+def board_plain(name: str, cols: dict, width: int) -> list[str]:
+    """The board as plain text (no Rich): columns side by side when wide, stacked when narrow."""
+    cards = board_cards(cols)
 
     def cut(t: str, n: int) -> str:
-        if vis(t) <= n:
-            return t
-        plain = ANSI_RE.sub("", t)
-        return plain[:max(1, n - 1)] + "…"
+        return t if len(t) <= n else t[:max(1, n - 1)] + "…"
 
-    def wrap(t: str, n: int, lines: int = 3) -> list[str]:
-        words, rows, cur = t.split(), [], ""
-        for w_ in words:
+    def wrap(t: str, n: int, most: int = 3) -> list[str]:
+        rows, cur = [], ""
+        for w_ in t.split():
             if cur and len(cur) + 1 + len(w_) > n:
                 rows.append(cur)
                 cur = w_
             else:
                 cur = f"{cur} {w_}".strip()
         rows.append(cur)
-        if len(rows) > lines:
-            rows = rows[:lines]
+        if len(rows) > most:
+            rows = rows[:most]
             rows[-1] = cut(rows[-1] + " …", n)
-        return [paint(cut(r, n), "bold") for r in rows if r]
+        return [cut(r, n) for r in rows if r]
 
-    cards = board_cards(cols, paint)
-    counts = {k: len(v) for k, v in cols.items()}
-    head = paint(name, "head") + paint("  " + "  ".join(f"{label.split(' (')[0].lower()} {counts[k]}"
-                                                         for k, label in BOARD_TITLES if counts[k]), "muted")
-    lines = [head]
+    def render(line, n):
+        if line and line[0][0] == "WRAP":
+            return wrap(line[1][0], n)
+        return [cut("".join(t for t, _ in line), n)]
+    lines = [f"{name}  {board_summary(cols)}"]
     gap = 2
-    if width >= 100:  # side by side
+    if width >= 100:
         cw = (width - gap * 4) // 5
         columns = []
         for key, label in BOARD_TITLES:
-            col = [paint(cut(label, cw), "bold"), paint("─" * min(cw, vis(label) + 2), "muted")]
-            for card in cards[key] or [[paint("–", "muted")]]:
+            col = [cut(label, cw), "─" * min(cw, len(label) + 2)]
+            for card in cards[key] or [[[("–", "")]]]:
                 for ln in card:
-                    col += wrap(ln[5:], cw) if ln.startswith("WRAP:") else [cut(ln, cw)]
+                    col += render(ln, cw)
                 col.append("")
             columns.append(col)
         for row in range(max(len(c) for c in columns)):
             parts = [(c[row] if row < len(c) else "") for c in columns]
-            lines.append("".join(p + " " * (cw + gap - vis(p)) for p in parts[:-1]) + parts[-1])
+            lines.append(("".join(p.ljust(cw + gap) for p in parts[:-1]) + parts[-1]).rstrip())
         while lines and not lines[-1].strip():
             lines.pop()
-    else:  # stacked
+    else:
         for key, label in BOARD_TITLES:
             if not cards[key]:
                 continue
-            lines.append(paint(label, "bold"))
+            lines.append(label)
             for card in cards[key]:
-                first, rest = card[0], card[1:]
-                lines.append("  " + cut(first, width - 2))
-                for ln in rest:
-                    lines += ["    " + x for x in (wrap(ln[5:], width - 4) if ln.startswith("WRAP:") else [cut(ln, width - 4)])]
+                lines += ["  " + x for x in render(card[0], width - 2)]
+                for ln in card[1:]:
+                    lines += ["    " + x for x in render(ln, width - 4)]
     return lines
 
 
@@ -3537,21 +3576,26 @@ def cmd_board(a) -> None:
         close_box()
         return watch(argv, {**clean_env(), "AGENT_HOME": str(AGENT_HOME)}, max(1.0, a.every))
     width = int(os.environ.get("AGENT_ADDON_COLUMNS") or shutil.get_terminal_size().columns) - 1
-    color = os.environ.get("AGENT_ADDON_COLOR") == "1" or (sys.stdout.isatty() and OUT is not None)
     reg = load_registry()
-    blocks = []
+    shown = 0
     for name in names:
         cols = board_columns(name, Path(reg[name]["source"]), bm)
         if not any(cols.values()):
             if chosen:
-                blocks.append([name, 'Nothing on the board yet. Add an idea: agent board add "…"'])
+                heading(f"Board · {name}")
+                note('Nothing on the board yet. Add an idea: agent board add "…"')
+                close_box()
+                shown += 1
             continue
-        blocks.append(board_render(name, cols, width, color))
+        shown += 1
+        if OUT is not None:
+            board_rich(name, cols, width)
+        else:
+            print(("\n" if shown > 1 else "") + "\n".join(board_plain(name, cols, width)))
+    if not shown:
+        heading("Board")
+        note('Nothing on the board yet. Add an idea: agent board add "…"  (inside a repo, or with --project)')
     close_box()
-    if not blocks:
-        print("Nothing on the board yet. Add an idea: agent board add \"…\"  (inside a repo, or with --project)")
-        return
-    print("\n\n".join("\n".join(b) for b in blocks))
 
 
 # ---------------------------------------------------------------- help
@@ -3837,17 +3881,32 @@ def welcome() -> None:
     banner([("agent", "bold"),
             (f"{tilde(AGENT_HOME)}  ·  {len(reg)} shared repo{'s' * (len(reg) != 1)}", "muted"),
             ("● container running", "ok") if up else ("○ container stopped  (agent up)", "muted")])
-    heading("Commands")
-    for cmd, what in (("agent board", "what the agent is doing, waiting on, done"),
-                      ("agent pull", "see what the agent did"), ("agent review <task>", "handoff + changes in VS Code"),
-                      ("agent merge <task>", "take the changes, staged"), ("agent share PATH --yes", "give it a repo"),
-                      ("agent storage", "disk space"), ("agent doctor", "health check"),
-                      ("agent checkup", "has it behaved?"),
-                      ("agent update", "get the newest version"), ("agent --help", "everything")):
+    p = build_parser()
+    subs = next(x for x in p._actions if isinstance(x, argparse._SubParsersAction))
+    helps = {c.dest: (c.help or "").replace("%%", "%") for c in subs._choices_actions}
+    addons = installed_addons()
+
+    def line(cmd: str, what: str) -> None:
+        what = what.removesuffix("  [addon]")
         if OUT is None:
-            print(f"  {cmd.ljust(24)}{what}")
+            print(f"  {cmd.ljust(14)}{what}")
         else:
-            emit(Text.assemble(("  " + cmd.ljust(24), "cmd"), (what, "muted")))
+            emit(hang(Text("  " + cmd.ljust(14), "cmd"), Text(what, "muted")))
+    heading("Commands")
+    for title, names in COMMAND_GROUPS:
+        subheading(title)
+        for n in names:
+            if n in helps:
+                line(n, helps[n])
+    subheading("Addons")
+    for n, m in addons.items():
+        line(n, m["description"])
+    more = [n for n in builtin_addons() if n not in addons]
+    if not addons:
+        note("None installed yet.")
+    if more:
+        hint("Official ones to install", "agent addon install " + " ".join(more))
+    hint("Details of any command", "agent COMMAND --help")
     close_box()
 
 
