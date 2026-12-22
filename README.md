@@ -134,6 +134,7 @@ Options:
 - `agent shell` opens a shell inside it.
 - `agent secrets` lists, adds or removes files the agent never gets (see [Secrets](#secrets)).
 - `agent mount` lists, adds or removes folders from your PC the agent may read, such as a Vivado install (see [Lend a folder from your PC](#lend-a-folder-from-your-pc)).
+- `agent board` shows what the agent is working on, waiting on you for, and has done (see [Board](#board)).
 - `agent addon` lists, installs, updates or removes addons: extra commands such as `agent vivado` (see [Addons](#addons)).
 - `agent unshare --project NAME` stops sharing a repo.
 
@@ -211,6 +212,27 @@ agent mount rm /data/AMD/2025.2      # take it back
 - **The agent wires it up.** It adds a launcher in `/tools/bin`, any missing libraries in `/tools/sysroot/<tool>`, and records it as `tools record vivado --source host:/data/AMD/2025.2/Vivado …`.
 - **Refused:** `/`, your home folder or any folder holding it, hidden folders in your home (`~/.ssh` and the like), shared repos and folders inside them (their secrets would get past `agent secrets`), the agent's own folder, and paths that would hide the container's own (`/usr`, `/etc`, `/tools`, `/work`, …).
 - **Hardware.** FPGA boards are reached over the network through `hw_server` (port 3121), on your PC or someone else's, not as USB devices in the container. The agent programs a board only when you ask it to in that chat.
+
+## Board
+
+`agent board` is a kanban board of the agent's work in the repo you're in (outside a repo: every repo).
+
+```
+agent board                         # Ideas · Working · Waiting for you · Review · Done (7 days)
+agent board add "notify addon" --note "desktop notifications when a build finishes"
+agent board rm 3                    # drop idea #3
+agent board --watch                 # live; or --new-term for its own window
+```
+
+Then tell the agent "work on #1" or "take the next idea".
+
+- **Ideas** are yours, or the agent's when you ask it to keep something for later.
+- **Working:** the agent's unmerged branches without a handoff. ● means it's active right now, ○ means paused. Long tasks show a progress note like "3/5 opt stage".
+- **Waiting for you:** the agent is blocked on you, with its question. It leaves this column once the agent commits again or carries on.
+- **Review:** handed off, not merged yet, with the `agent review` command to run.
+- **Done:** merged in the last 7 days.
+
+Working, Review and Done come from branches, handoffs and merges, so they're always right. Only ideas, questions and progress notes are stored, in `~/Agent/handoffs/<repo>/board.json`. The agent writes them with its `board` command; `agent-task` moves cards on start and handoff by itself.
 
 ## Addons
 

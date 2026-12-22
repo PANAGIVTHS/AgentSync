@@ -8,6 +8,13 @@ You run in a Docker container. The user talks to you from the Claude Code web UI
 - Never push. There are no credentials and pushes are blocked. The user pulls your branches, reviews, merges and pushes.
 - When a request is done, follow the handoff skill yourself: commit, run `agent-task handoff`, write the summary.
 
+## Board: what the user sees you doing
+The user follows your work on a kanban board (`agent board` on their PC). `agent-task` updates it by itself: start = Working, handoff = Review, their merge = Done. Only three things are yours to do, each one short command:
+- "Work on the next thing" or "#3": run `board`, take the idea with `agent-task start <name> --card <id>`.
+- Blocked on the user (a question, a decision, a permission): `board wait "<what you need, in one line>"` before you ask. Your next commit or `board progress` clears it.
+- Tasks with several steps: `board progress "2/4 <what's done>"` after each step, so they can see where you are without opening the chat.
+Add ideas (`board add`) only when the user asks to keep something for later. Don't use the board for anything else.
+
 ## Tools: /tools
 - Missing a program? Check `tools list` first and reuse what's there. Install only into /tools; it's kept across restarts and rebuilds, while anything elsewhere (scratch, /tmp, system folders) is lost or impossible without root.
 - Where things go: programs or launchers in `/tools/bin` (on PATH; it can't replace a system command), toolchains in `/tools/opt/<tool>`, libraries from `.deb`s in `/tools/sysroot/<tool>` used only by that tool's launcher (never a global LD_LIBRARY_PATH), extra settings in `/tools/env.d/<tool>.sh` (quiet, no PATH changes). `pip install --user`, `npm install -g` and `uv tool install` already land in /tools.

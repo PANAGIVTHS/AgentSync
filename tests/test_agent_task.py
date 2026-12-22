@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from helpers import BIN, ROOT, Sandbox
@@ -68,6 +69,20 @@ class AgentTaskTest(unittest.TestCase):
         self.assertIn("rebased onto the user's latest main", out)
         self.assertIn(str(self.handoffs / "proj" / "uart-fix.md"), out)
         self.assertTrue((self.work / "other.txt").exists())
+
+    def test_start_and_handoff_keep_the_board_current(self):
+        board = BIN / "board"
+        env = {"AGENT_HANDOFFS": str(self.handoffs), "AGENT_WORK": str(self.work.parent)}
+        self.s.run(board, "add", "the uart idea", cwd=self.work, **env)
+        self.assertIn("#1 the uart idea is now being worked on", self.task("start", "uart", "--card", "1").stdout)
+        self.commit("src/a.txt", "two\n", "Fix uart")
+        self.s.run(board, "wait", "Which baud rate?", cwd=self.work, **env)
+        cards = json.loads((self.handoffs / "proj" / "board.json").read_text())["cards"]
+        self.assertEqual((cards[0]["task"], cards[0]["waiting"]), ("uart", "Which baud rate?"))
+        self.task("handoff")
+        cards = json.loads((self.handoffs / "proj" / "board.json").read_text())["cards"]
+        self.assertEqual(cards[0]["waiting"], "")
+        self.assertIn("no card #9", self.task("start", "other", "--card", "9", check=False).stderr)
 
     def test_handoff_refuses_dirty_tree_and_bad_base(self):
         self.task("start", "x")

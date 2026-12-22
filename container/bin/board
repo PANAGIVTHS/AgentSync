@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""board: the kanban board you and the user share (standard library only).
+
+One file per repo, /handoffs/<project>/board.json (~/Agent/handoffs/<project>/board.json on the
+user's PC). It holds only what can't be worked out from git: ideas, what a task is waiting on,
+and progress notes. Working, Review and Done come from branches, handoffs and merges, so they
+never drift. `agent board` on the user's PC shows it; `agent-task` keeps it current by itself.
+
+  board                          ideas, and your tasks' cards, for this repo
+  board add TITLE [--note TEXT]  an idea (only when the user asks to keep it for later)
+  board take ID                  link an idea to the current task (or: agent-task start NAME --card ID)
+  board progress TEXT            where the current task is, e.g. "2/4 parser done" (clears waiting)
+  board wait QUESTION            the current task is blocked on the user; say what you need
+  board resume                   no longer waiting (also cleared by progress, a commit and handoff)
+  board rm ID                    remove an idea
+
+The user's PC imports this file to read and write the same board.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+HANDOFFS = Path(os.environ.get("AGENT_HANDOFFS", "/handoffs"))
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+MAX_CARDS = 500
+MAX_TEXT = 300
+MAX_BYTES = 512 * 1024
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def text(value, limit: int = MAX_TEXT) -> str:
+    """Card text: one line, no control characters, capped."""
+    return CONTROL.sub("", " ".join(str(value or "").split()))[:limit]
+
+
+# ---------------------------------------------------------------- storage (shared with the user's PC)
+
+def board_file(folder: Path) -> Path:
+    return folder / "board.json"
+
+
+@contextmanager
+def locked(folder: Path):
+    """One writer at a time, in the container or on the PC (same file, same kernel)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = folder / ".board.lock"
+    if lock.is_symlink():
+        lock.unlink()
+    with open(lock, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def clean_card(c) -> dict | None:
+    if not isinstance(c, dict) or not isinstance(c.get("id"), int):
+        return None
+    out = {"id": c["id"]}
+    for k in ("title", "note", "task", "waiting", "progress", "by"):
+        out[k] = text(c.get(k, ""), 40 if k in ("task", "by") else MAX_TEXT)
+    for k in ("created", "updated", "waiting_at", "progress_at"):
+        v = c.get(k)
+        out[k] = float(v) if isinstance(v, (int, float)) else 0.0
+    return out
+
+
+def load(folder: Path) -> list[dict]:
+    """The cards, checked: whoever wrote the file, only expected fields of expected types survive."""
+    f = board_file(folder)
+    try:
+        if f.is_symlink() or not f.is_file() or f.stat().st_size > MAX_BYTES:
+            return []
+        data = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return []
+    cards = data.get("cards", []) if isinstance(data, dict) else []
+    return [c for c in (clean_card(c) for c in cards[:MAX_CARDS]) if c]
+
+
+def save(folder: Path, cards: list[dict]) -> None:
+    f = board_file(folder)
+    tmp = folder / ".board.json.tmp"
+    tmp.write_text(json.dumps({"version": 1, "cards": cards[-MAX_CARDS:]}, indent=1) + "\n")
+    os.replace(tmp, f)
+
+
+def new_card(cards: list[dict], title: str, by: str, note: str = "", task: str = "") -> dict:
+    now = time.time()
+    card = {"id": max((c["id"] for c in cards), default=0) + 1, "title": text(title), "note": text(note),
+            "task": text(task, 40), "waiting": "", "progress": "", "by": by, "created": now, "updated": now,
+            "waiting_at": 0.0, "progress_at": 0.0}
+    cards.append(card)
+    return card
+
+
+def card_of_task(cards: list[dict], task: str, create: bool = True) -> dict | None:
+    found = next((c for c in cards if c["task"] == task), None)
+    if found is None and create:
+        found = new_card(cards, task.replace("-", " "), "agent", task=task)
+    return found
+
+
+def update(folder: Path, change) -> object:
+    """change(cards) under the lock; the board is saved afterwards."""
+    with locked(folder):
+        cards = load(folder)
+        result = change(cards)
+        save(folder, cards)
+        return result
+
+
+# ---------------------------------------------------------------- the agent's side
+
+def project() -> tuple[str, Path]:
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    top = Path(p.stdout.strip()) if p.returncode == 0 else None
+    if not top or top.parent != Path(os.environ.get("AGENT_WORK", "/work")):
+        die("not inside a project. cd /work/<project> first")
+    return top.name, HANDOFFS / top.name
+
+
+def current_task() -> str:
+    branch = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+    if not branch.startswith("agent/"):
+        die("not on a task branch: start one first (agent-task start NAME)")
+    return branch.removeprefix("agent/")
+
+
+def on_start(folder: Path, task: str, card_id: int | None) -> str:
+    """agent-task start: link the chosen idea, and clear an old 'waiting'."""
+    def change(cards):
+        now = time.time()
+        if card_id is not None:
+            card = next((c for c in cards if c["id"] == card_id), None)
+            if card is None:
+                die(f"no card #{card_id} (see: board)")
+            if card["task"] and card["task"] != task:
+                die(f"card #{card_id} already belongs to task {card['task']}")
+            old = card_of_task(cards, task, create=False)
+            if old is not None and old is not card:
+                cards.remove(old)
+            card["task"] = task
+        else:
+            card = card_of_task(cards, task)
+        card["waiting"], card["waiting_at"], card["updated"] = "", 0.0, now
+        return f"board: #{card['id']} {card['title']} is now being worked on"
+    return update(folder, change)
+
+
+def on_handoff(folder: Path, task: str) -> None:
+    def change(cards):
+        card = card_of_task(cards, task)
+        card["waiting"], card["waiting_at"], card["progress"], card["progress_at"] = "", 0.0, "", 0.0
+        card["updated"] = time.time()
+    update(folder, change)
+
+
+def cmd_list(folder: Path, name: str) -> None:
+    cards = load(folder)
+    ideas = [c for c in cards if not c["task"]]
+    tasks = [c for c in cards if c["task"]]
+    print(f"board · {name}")
+    print("ideas:" if ideas else "ideas: none")
+    for c in ideas:
+        print(f"  #{c['id']} {c['title']}" + (f" — {c['note']}" if c["note"] else "") + f"  ({c['by']})")
+    for c in tasks:
+        extra = [f"waiting: {c['waiting']}"] if c["waiting"] else []
+        extra += [f"progress: {c['progress']}"] if c["progress"] else []
+        if extra:
+            print(f"  agent/{c['task']}: " + " · ".join(extra))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="board", description="the kanban board shared with the user")
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("add")
+    s.add_argument("title")
+    s.add_argument("--note", default="")
+    sub.add_parser("take").add_argument("id", type=int)
+    sub.add_parser("progress").add_argument("text")
+    sub.add_parser("wait").add_argument("question")
+    sub.add_parser("resume")
+    sub.add_parser("rm").add_argument("id", type=int)
+    s = sub.add_parser("_start")  # used by agent-task
+    s.add_argument("task")
+    s.add_argument("--card", type=int)
+    sub.add_parser("_handoff").add_argument("task")
+    a = ap.parse_args()
+    name, folder = project()
+
+    if a.cmd in (None, "list"):
+        return cmd_list(folder, name)
+    if a.cmd == "_start":
+        return print(on_start(folder, a.task, a.card))
+    if a.cmd == "_handoff":
+        return on_handoff(folder, a.task)
+    if a.cmd == "add":
+        card = update(folder, lambda cards: new_card(cards, a.title, "agent", a.note))
+        return print(f"added idea #{card['id']}: {card['title']}")
+    if a.cmd == "rm":
+        def rm(cards):
+            card = next((c for c in cards if c["id"] == a.id), None)
+            if card is None or card["task"]:
+                die(f"no idea #{a.id} (cards of tasks go when the task is merged)")
+            cards.remove(card)
+        update(folder, rm)
+        return print(f"removed #{a.id}")
+    task = current_task()
+    if a.cmd == "take":
+        return print(on_start(folder, task, a.id))
+
+    def change(cards):
+        card, now = card_of_task(cards, task), time.time()
+        if a.cmd == "progress":
+            card["progress"], card["progress_at"] = text(a.text, 80), now
+            card["waiting"], card["waiting_at"] = "", 0.0
+        elif a.cmd == "wait":
+            card["waiting"], card["waiting_at"] = text(a.question), now
+        elif a.cmd == "resume":
+            card["waiting"], card["waiting_at"] = "", 0.0
+        card["updated"] = now
+        return card
+    card = update(folder, change)
+    print(f"board: #{card['id']} {card['title']}: " + {"progress": f"progress \"{card['progress']}\"",
+                                                       "wait": "waiting for the user", "resume": "working"}[a.cmd])
+
+
+if __name__ == "__main__":
+    main()

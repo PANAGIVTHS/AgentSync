@@ -3294,11 +3294,271 @@ def watch(cmd: list[str], env: dict, every: float) -> None:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
+# ---------------------------------------------------------------- board
+# A kanban board per repo. Ideas, what a task waits on and progress notes live in
+# ~/Agent/handoffs/<repo>/board.json (the agent's `board` command writes them too). Working,
+# Review and Done are worked out here from branches, handoffs and merges, so they can't drift.
+
+BOARD_LIVE = 20 * 60          # a task with activity this recent counts as being worked on now
+BOARD_DONE = 7 * 86400        # merged tasks stay in Done this long
+
+
+def load_board_module():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("agent_board", str(REPO / "container" / "bin" / "board"))
+    spec = importlib.util.spec_from_loader("agent_board", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def board_folder(name: str) -> Path:
+    return AGENT_HOME / "handoffs" / name
+
+
+def clone_branch(name: str) -> str:
+    """The branch checked out in the agent's clone, read from .git/HEAD (nothing of the agent's is run)."""
+    head = work_of(name) / ".git" / "HEAD"
+    try:
+        if head.is_symlink():
+            return ""
+        text = head.read_text(errors="replace")[:300].strip()
+    except OSError:
+        return ""
+    return text.removeprefix("ref: refs/heads/") if text.startswith("ref: refs/heads/") else ""
+
+
+def clone_activity(name: str) -> float:
+    """When the agent last touched its clone: commits, checkouts, staging."""
+    git_dir = work_of(name) / ".git"
+    times = []
+    for f in (git_dir / "index", git_dir / "logs" / "HEAD"):
+        try:
+            if not f.is_symlink():
+                times.append(f.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times, default=0.0)
+
+
+def board_columns(name: str, src: Path, bm) -> dict[str, list[dict]]:
+    """Every card in its column: ideas, working, waiting, review, done."""
+    settle(src, name)
+    fetch_agent(src)
+    cards = bm.load(board_folder(name))
+    by_task = {c["task"]: c for c in cards if c["task"]}
+    cols = {k: [] for k in ("ideas", "working", "waiting", "review", "done")}
+    cols["ideas"] = [{"card": c} for c in cards if not c["task"]]
+    now, current, touched = time.time(), clone_branch(name), clone_activity(name)
+    prune = []
+    for task in agent_tasks(src):
+        ref = f"refs/remotes/agent/{task}"
+        card = by_task.get(task) or {"title": task.replace("-", " "), "waiting": "", "progress": "",
+                                     "waiting_at": 0.0, "progress_at": 0.0, "updated": 0.0, "id": None}
+        tip = float(out(src, "log", "-1", "--format=%ct", ref) or 0)
+        state = task_state(src, name, task)
+        item = {"task": task, "card": card, "tip": tip, "state": state}
+        if state == "merged":
+            if now - tip < BOARD_DONE:
+                cols["done"].append(item)
+            elif card.get("id"):
+                prune.append(card["id"])
+            continue
+        if card["waiting"] and card["waiting_at"] >= tip:  # a commit after asking means it went on
+            cols["waiting"].append(item)
+            continue
+        handoff = handoff_of(name, task)
+        handed = handoff.stat().st_mtime if handoff.exists() else 0.0
+        later = max(card["progress_at"], tip if not handed else 0.0)
+        if state.startswith("staged") or (handed and handed >= later):
+            cols["review"].append(item)
+        else:
+            item["live"] = (f"agent/{task}" == current and now - max(touched, tip, card["updated"]) < BOARD_LIVE)
+            item["since"] = max(touched if f"agent/{task}" == current else 0.0, tip, card["updated"])
+            cols["working"].append(item)
+    if prune:
+        bm.update(board_folder(name), lambda cs: cs.__setitem__(slice(None), [c for c in cs if c["id"] not in prune]))
+    cols["working"].sort(key=lambda i: (not i["live"], -i["since"]))
+    cols["review"].sort(key=lambda i: -i["tip"])
+    cols["done"].sort(key=lambda i: -i["tip"])
+    return cols
+
+
+def board_ago(t: float) -> str:
+    sec = max(0, time.time() - t)
+    for unit, n in (("d", 86400), ("h", 3600), ("min", 60)):
+        if sec >= n:
+            return f"{int(sec // n)} {unit}"
+    return "now"
+
+
+def board_cards(cols: dict, paint) -> dict[str, list[list[str]]]:
+    """Each column as cards, each card as lines (the first is its title)."""
+    def title(item):
+        card = item["card"]
+        return (f"#{card['id']} " if card.get("id") else "") + sanitize(card["title"] or item.get("task", ""))
+    out_ = {k: [] for k in cols}
+    for item in cols["ideas"]:
+        c = item["card"]
+        out_["ideas"].append([paint("· ", "muted") + title(item)] + ([paint(sanitize(c["note"]), "muted")] if c["note"] else []))
+    for item in cols["working"]:
+        c = item["card"]
+        mark = paint("● ", "warn") if item["live"] else paint("○ ", "muted")
+        when = board_ago(item["since"])
+        state = ("working, active " + ("just now" if when == "now" else f"{when} ago")) if item["live"] \
+            else f"paused for {when}" if when != "now" else "paused"
+        out_["working"].append([mark + title(item)] + ([sanitize(c["progress"])] if c["progress"] else [])
+                               + [paint(state, "muted")])
+    for item in cols["waiting"]:
+        out_["waiting"].append([paint("? ", "bad") + title(item), "WRAP:" + sanitize(item["card"]["waiting"])])
+    for item in cols["review"]:
+        state = item["state"]
+        if state.startswith("staged"):
+            out_["review"].append([paint("· ", "ok") + title(item), paint("staged: commit to finish", "muted")])
+        else:
+            out_["review"].append([paint("· ", "ok") + title(item), paint(state.replace(" new since merge", " new since your merge") if "since" in state
+                                         else f"{state} commit{'s' * (not state.startswith('1 '))}", "muted"),
+                                   paint(f"agent review {item['task']}", "muted")])
+    for item in cols["done"]:
+        when = board_ago(item["tip"])
+        out_["done"].append([paint("✓ ", "ok") + title(item), paint("just now" if when == "now" else f"{when} ago", "muted")])
+    return out_
+
+
+BOARD_TITLES = (("ideas", "Ideas"), ("working", "Working"), ("waiting", "Waiting for you"), ("review", "Review"),
+                ("done", "Done (7 days)"))
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def board_render(name: str, cols: dict, width: int, color: bool) -> list[str]:
+    styles = {"head": "1;38;2;217;119;87", "muted": "38;2;153;153;153", "warn": "1;38;2;255;193;7",
+              "bad": "1;38;2;255;107;128", "ok": "1;38;2;78;186;101", "bold": "1"}
+    paint = (lambda t, st: f"\x1b[{styles[st]}m{t}\x1b[0m" if t else t) if color else (lambda t, st: t)
+    vis = lambda t: len(ANSI_RE.sub("", t))
+
+    def cut(t: str, n: int) -> str:
+        if vis(t) <= n:
+            return t
+        plain = ANSI_RE.sub("", t)
+        return plain[:max(1, n - 1)] + "…"
+
+    def wrap(t: str, n: int, lines: int = 3) -> list[str]:
+        words, rows, cur = t.split(), [], ""
+        for w_ in words:
+            if cur and len(cur) + 1 + len(w_) > n:
+                rows.append(cur)
+                cur = w_
+            else:
+                cur = f"{cur} {w_}".strip()
+        rows.append(cur)
+        if len(rows) > lines:
+            rows = rows[:lines]
+            rows[-1] = cut(rows[-1] + " …", n)
+        return [paint(cut(r, n), "bold") for r in rows if r]
+
+    cards = board_cards(cols, paint)
+    counts = {k: len(v) for k, v in cols.items()}
+    head = paint(name, "head") + paint("  " + "  ".join(f"{label.split(' (')[0].lower()} {counts[k]}"
+                                                         for k, label in BOARD_TITLES if counts[k]), "muted")
+    lines = [head]
+    gap = 2
+    if width >= 100:  # side by side
+        cw = (width - gap * 4) // 5
+        columns = []
+        for key, label in BOARD_TITLES:
+            col = [paint(cut(label, cw), "bold"), paint("─" * min(cw, vis(label) + 2), "muted")]
+            for card in cards[key] or [[paint("–", "muted")]]:
+                for ln in card:
+                    col += wrap(ln[5:], cw) if ln.startswith("WRAP:") else [cut(ln, cw)]
+                col.append("")
+            columns.append(col)
+        for row in range(max(len(c) for c in columns)):
+            parts = [(c[row] if row < len(c) else "") for c in columns]
+            lines.append("".join(p + " " * (cw + gap - vis(p)) for p in parts[:-1]) + parts[-1])
+        while lines and not lines[-1].strip():
+            lines.pop()
+    else:  # stacked
+        for key, label in BOARD_TITLES:
+            if not cards[key]:
+                continue
+            lines.append(paint(label, "bold"))
+            for card in cards[key]:
+                first, rest = card[0], card[1:]
+                lines.append("  " + cut(first, width - 2))
+                for ln in rest:
+                    lines += ["    " + x for x in (wrap(ln[5:], width - 4) if ln.startswith("WRAP:") else [cut(ln, width - 4)])]
+    return lines
+
+
+def cmd_board(a) -> None:
+    bm = load_board_module()
+    if a.action in ("add", "rm"):
+        name, _ = resolve_project(a.project)
+        folder = board_folder(name)
+        if a.action == "add":
+            title = " ".join(a.words).strip()
+            if not title:
+                raise Fail('say what: agent board add "the idea"')
+            card = bm.update(folder, lambda cards: bm.new_card(cards, title, "you", a.note or ""))
+            heading(f"Board · {name}")
+            ok(f"added idea #{card['id']}: {card['title']}")
+            hint("The agent takes it when you say", f"work on #{card['id']}")
+        else:
+            ids = []
+            for w in a.words:
+                if not w.lstrip("#").isdigit():
+                    raise Fail(f"not a card number: {w}")
+                ids.append(int(w.lstrip("#")))
+            if not ids:
+                raise Fail("say which: agent board rm 3")
+
+            def rm(cards):
+                gone = [c for c in cards if c["id"] in ids and not c["task"]]
+                missing = set(ids) - {c["id"] for c in gone}
+                if missing:
+                    raise Fail("no idea " + ", ".join(f"#{i}" for i in sorted(missing))
+                               + " (cards of tasks leave by themselves once merged)")
+                cards[:] = [c for c in cards if c not in gone]
+            bm.update(folder, rm)
+            heading(f"Board · {name}")
+            ok("removed " + ", ".join(f"#{i}" for i in ids))
+        return
+    here = Path.cwd().resolve()
+    inside = any(here == Path(i["source"]) or Path(i["source"]) in here.parents for i in load_registry().values())
+    chosen = not a.all and (a.project or inside)
+    names = [resolve_project(a.project)[0]] if chosen else sorted(load_registry())
+    if a.new_term or a.watch:
+        argv = [sys.executable, str(Path(__file__).resolve()), "board"] + \
+               (["--all"] if len(names) > 1 or a.all else ["--project", names[0]] if names else [])
+        if a.new_term:
+            close_box()
+            return new_terminal(argv + ["--watch", "--every", str(a.every)])
+        close_box()
+        return watch(argv, {**clean_env(), "AGENT_HOME": str(AGENT_HOME)}, max(1.0, a.every))
+    width = int(os.environ.get("AGENT_ADDON_COLUMNS") or shutil.get_terminal_size().columns) - 1
+    color = os.environ.get("AGENT_ADDON_COLOR") == "1" or (sys.stdout.isatty() and OUT is not None)
+    reg = load_registry()
+    blocks = []
+    for name in names:
+        cols = board_columns(name, Path(reg[name]["source"]), bm)
+        if not any(cols.values()):
+            if chosen:
+                blocks.append([name, 'Nothing on the board yet. Add an idea: agent board add "…"'])
+            continue
+        blocks.append(board_render(name, cols, width, color))
+    close_box()
+    if not blocks:
+        print("Nothing on the board yet. Add an idea: agent board add \"…\"  (inside a repo, or with --project)")
+        return
+    print("\n\n".join("\n".join(b) for b in blocks))
+
+
 # ---------------------------------------------------------------- help
 # argparse's help and errors, drawn in the same boxes as everything else.
 
 COMMAND_GROUPS = (
-    ("Daily", ("pull", "review", "merge", "push")),
+    ("Daily", ("board", "pull", "review", "merge", "push")),
     ("Repos", ("share", "secrets", "unshare", "list")),
     ("Container", ("up", "down", "restart", "logs", "attach", "shell", "login", "mount")),
     ("This machine", ("setup", "update", "doctor", "checkup", "storage", "completion", "addon")),
@@ -3501,6 +3761,18 @@ def build_parser(with_addons: bool = True) -> argparse.ArgumentParser:
     s.add_argument("folders", nargs="*", metavar="PATH", help="folders on this PC (Tab completes)")
     s.set_defaults(fn=cmd_mount)
 
+    s = sub.add_parser("board", help="kanban board: ideas, what the agent is working on, waiting for you, review, done")
+    s.add_argument("action", nargs="?", choices=["show", "add", "rm"], default="show",
+                   help="show (default), add an idea, or rm ideas")
+    s.add_argument("words", nargs="*", metavar="TEXT", help='add: the idea ("…"); rm: card numbers')
+    s.add_argument("--note", help="add: a longer description")
+    s.add_argument("--project", help="shared repo name (default: the repo you're in; outside one: all)")
+    s.add_argument("--all", action="store_true", help="every shared repo")
+    s.add_argument("--watch", action="store_true", help="keep it on screen, refreshed live (Ctrl-C to stop)")
+    s.add_argument("--every", type=float, default=5.0, metavar="SEC", help="with --watch: seconds between refreshes")
+    s.add_argument("--new-term", action="store_true", help="open it, live, in a new terminal window")
+    s.set_defaults(fn=cmd_board)
+
     s = sub.add_parser("addon", help="commands added by addons: list, install, update or rm them")
     s.add_argument("action", nargs="?", choices=["list", "install", "update", "rm"], default="list",
                    help="list (default), install, update or rm")
@@ -3566,7 +3838,8 @@ def welcome() -> None:
             (f"{tilde(AGENT_HOME)}  ·  {len(reg)} shared repo{'s' * (len(reg) != 1)}", "muted"),
             ("● container running", "ok") if up else ("○ container stopped  (agent up)", "muted")])
     heading("Commands")
-    for cmd, what in (("agent pull", "see what the agent did"), ("agent review <task>", "handoff + changes in VS Code"),
+    for cmd, what in (("agent board", "what the agent is doing, waiting on, done"),
+                      ("agent pull", "see what the agent did"), ("agent review <task>", "handoff + changes in VS Code"),
                       ("agent merge <task>", "take the changes, staged"), ("agent share PATH --yes", "give it a repo"),
                       ("agent storage", "disk space"), ("agent doctor", "health check"),
                       ("agent checkup", "has it behaved?"),

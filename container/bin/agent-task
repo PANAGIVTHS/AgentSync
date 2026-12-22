@@ -17,6 +17,19 @@ import sys
 from pathlib import Path
 
 HANDOFFS = Path(os.environ.get("AGENT_HANDOFFS", "/handoffs"))
+
+
+def board():
+    """The shared kanban board (container/bin/board), loaded as a module."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("agent_board", str(Path(__file__).resolve().parent / "board"))
+    spec = importlib.util.spec_from_loader("agent_board", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 REFSPECS = ("+refs/heads/*:refs/remotes/desktop/*",
             "+refs/wip/*:refs/remotes/desktop-wip/*",
             "+refs/merged/*:refs/remotes/desktop-merged/*")
@@ -123,6 +136,8 @@ def catch_up(branch: str, task: str, base: str) -> None:
 
 def cmd_start(a) -> None:
     root()
+    if a.card is not None and not any(c["id"] == a.card for c in board().load(HANDOFFS / root().name)):
+        die(f"no card #{a.card} on the board (see: board)")
     fetch()
     task = slug(a.name)
     branch = f"agent/{task}"
@@ -153,6 +168,7 @@ def cmd_start(a) -> None:
         print(f"created {branch} from the user's {base} ({git('rev-parse', '--short', 'HEAD')})")
     if handoff_file(task).exists():
         print(f"earlier handoff: {handoff_file(task)}")
+    print(board().on_start(HANDOFFS / root().name, task, a.card))
 
 
 def cmd_status(_a) -> None:
@@ -214,6 +230,7 @@ def cmd_handoff(_a) -> None:
         print(f"  … {len(commits) - 15} more")
     if stat:
         print(f"  {stat[-1].strip()}")
+    board().on_handoff(HANDOFFS / root().name, task)
     action = "Update" if f.exists() else "Write"
     print(f"\n{action} the handoff at {f} with these headings (under 30 lines):\n"
           f"# {task}\n## Summary\n## Changes\n## Verification\n## Risks and follow-ups")
@@ -225,6 +242,7 @@ def main() -> None:
     s = sub.add_parser("start", help="create or resume agent/<name>")
     s.add_argument("name")
     s.add_argument("--from", dest="base", help="user branch to start from (default: their default branch)")
+    s.add_argument("--card", type=int, help="the board idea this task works on (see: board)")
     s.set_defaults(fn=cmd_start)
     sub.add_parser("status").set_defaults(fn=cmd_status)
     sub.add_parser("handoff").set_defaults(fn=cmd_handoff)
