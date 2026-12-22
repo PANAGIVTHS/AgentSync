@@ -3151,7 +3151,7 @@ def cmd_addon(a) -> None:
             note("None installed.")
         more = [n for n in builtin_addons() if n not in reg]
         if more:
-            hint("Official, not installed", "agent addon install " + " | ".join(more))
+            hint("Official, not installed", "agent addon install " + " ".join(more))
         return
     if not a.names:
         raise Fail(f"say which: agent addon {a.action} NAME")
@@ -3242,7 +3242,8 @@ def cmd_run_addon(a) -> None:
         if v not in (None, False):
             args += [o["flag"]] + ([str(v)] if o.get("value") else [])
     env = {**clean_env(), **addon_project(a.project), "AGENT_HOME": str(AGENT_HOME), "AGENT_ADDON_DIR": str(folder),
-           "AGENT_ADDON_DATA": str(AGENT_HOME / "addon-data" / a.addon), "AGENT_PYTHON": sys.executable}
+           "AGENT_ADDON_DATA": str(AGENT_HOME / "addon-data" / a.addon), "AGENT_PYTHON": sys.executable,
+           "AGENT_CONTAINER": CONTAINER}
     if a.new_term:
         me = [sys.executable, str(Path(__file__).resolve()), a.addon, *args, "--watch", "--every", str(a.every)]
         if env.get("AGENT_PROJECT"):

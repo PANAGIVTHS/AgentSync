@@ -249,7 +249,7 @@ class AddonCliTest(unittest.TestCase):
         return folder
 
     def test_official_vivado_addon(self):
-        self.assertIn("agent addon install vivado", self.agent("addon").stdout)
+        self.assertRegex(self.agent("addon").stdout, r"agent addon install .*vivado")
         self.agent("addon", "install", "vivado", "--yes")
         self.assertTrue((self.home / "addons" / "vivado" / "status.py").is_file())
         self.assertIn("vivado", self.agent("addon", "list").stdout)

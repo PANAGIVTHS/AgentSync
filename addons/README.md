@@ -62,6 +62,7 @@ The program gets the command, then the options the user gave, as arguments: `hel
 | `AGENT_ADDON_COLOR` | `1` when colours will show (in `--watch`, output is captured, so check this rather than isatty) |
 | `AGENT_ADDON_WATCH` | `1` when redrawn by `--watch` |
 | `AGENT_HOME`, `AGENT_PYTHON` | the agent's folder, and the Python running `agent` |
+| `AGENT_CONTAINER` | the container's name, for `docker inspect` |
 
 For `--watch`, print one screenful and exit. `agent` runs the program again on every refresh.
 

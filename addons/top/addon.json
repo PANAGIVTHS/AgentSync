@@ -1,0 +1,10 @@
+{
+  "name": "top",
+  "version": "1.0.0",
+  "description": "what the agent's container is doing to your PC: CPU, RAM, chats, builds",
+  "run": ["top.py"],
+  "options": [
+    {"flag": "--all", "help": "every process, not just the busy ones"},
+    {"flag": "--mem", "help": "sort processes by memory instead of CPU"}
+  ]
+}
