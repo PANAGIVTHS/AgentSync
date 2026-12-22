@@ -1509,6 +1509,18 @@ def machine_file() -> Path:
     return AGENT_HOME / "machine.json"
 
 
+def source_tree(part: str, rev: str = "HEAD") -> str:
+    """The git tree id of container/ or claude/ in this AgentSync copy: what an image or config was made from."""
+    p = git(REPO, "rev-parse", f"{rev}:{part}", check=False) if (REPO / ".git").exists() else None
+    return p.stdout.strip() if p is not None and p.returncode == 0 else ""
+
+
+def remember_install(**parts: str) -> None:
+    info = json.loads(machine_file().read_text()) if machine_file().exists() else {}
+    info.setdefault("installed_from", {}).update(parts)
+    machine_file().write_text(json.dumps(info, indent=2) + "\n")
+
+
 def build_image(version: str | None) -> None:
     info = json.loads(machine_file().read_text()) if machine_file().exists() else {}
     version = version or info.get("claude_code") or "latest"
@@ -1523,6 +1535,7 @@ def build_image(version: str | None) -> None:
     m = re.search(r"\d+\.\d+\.\d+", p.stdout or "")
     info.update({"claude_code": m.group(0) if m else version, "built": time.strftime("%Y-%m-%d %H:%M")})
     machine_file().write_text(json.dumps(info, indent=2) + "\n")
+    remember_install(container=source_tree("container"))
     ok(f"image built; Claude Code {info['claude_code']} pinned for rebuilds on this machine")
 
 
@@ -1570,6 +1583,7 @@ def cmd_setup(a) -> None:
     shutil.copy2(REPO / "container" / "compose.yaml", AGENT_HOME / "compose.yaml")
     write_mounts()
     install_claude_config()
+    remember_install(claude=source_tree("claude"))
     install_gitconfig()
     restore_git_safety()
     init_vault()
@@ -1634,6 +1648,11 @@ def cmd_doctor(_a) -> None:
     if docker:
         check("docker daemon reachable", reachable)
         check("image built", run(["docker", "image", "inspect", IMAGE], check=False).returncode == 0, "agent setup")
+    made = (json.loads(machine_file().read_text()) if machine_file().exists() else {}).get("installed_from")
+    if made is not None:
+        check("image and agent instructions match this version of agent",
+              made.get("container") == source_tree("container") and made.get("claude") == source_tree("claude"),
+              "agent setup")
         check("container running", container_running(), "agent up")
     check("set up", (AGENT_HOME / "compose.yaml").exists(), "agent setup")
     if docker and container_running():
@@ -2896,7 +2915,12 @@ def cmd_update(a) -> None:
     info = json.loads(machine_file().read_text()) if machine_file().exists() else {}
     pinned = info.get("claude_code", "")
     changed = out(REPO, "diff", "--name-only", old, new).splitlines() if old != new else []
-    rebuild = any(f.startswith("container/") for f in changed)
+    # What's installed on this machine may be older than this copy even when nothing new was
+    # downloaded (e.g. after a `git pull` in the install folder): compare with what it was made from.
+    made = info.get("installed_from", {}) if info else None
+    image_stale = made is not None and made.get("container") != source_tree("container", new)
+    config_stale = made is not None and made.get("claude") != source_tree("claude", new)
+    rebuild = any(f.startswith("container/") for f in changed) or image_stale
 
     kv([["Install folder", (tilde(REPO) + ("  (shallow copy)" if shallow else ""), "path")],
         ["Installed", (f"{old[:9]}  {out(REPO, 'log', '-1', '--format=%s', old)}", "")],
@@ -2912,11 +2936,15 @@ def cmd_update(a) -> None:
     if changed:
         note(f"{len(changed)} file(s) change" + ("; the image will be rebuilt" if rebuild else
                                                  "; the image stays as it is"))
+    if image_stale and not any(f.startswith("container/") for f in changed):
+        note("the container image was built from an older version; it will be rebuilt")
+    if config_stale:
+        note("the agent's instructions and skills are from an older version; they'll be reinstalled")
     if a.check:
-        if old != new or (latest and latest != pinned):
+        if old != new or image_stale or config_stale or (latest and latest != pinned):
             hint("Update", "agent update" + (" --claude" if latest and latest != pinned else ""))
         return
-    if old == new and not a.claude and not a.reinstall:
+    if old == new and not a.claude and not a.reinstall and not image_stale and not config_stale:
         ok("already up to date")
         return
     if old != new:

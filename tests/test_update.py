@@ -1,3 +1,4 @@
+import json
 import shutil
 import unittest
 
@@ -49,6 +50,25 @@ class UpdateTest(unittest.TestCase):
         self.assertNotIn("# new", (inst / "container" / "Dockerfile").read_text())  # --check changes nothing
         self.assertIn("updated to", self.agent(inst, "--no-install").stdout)
         self.assertIn("# new", (inst / "container" / "Dockerfile").read_text())
+
+    def test_installed_parts_older_than_the_copy_are_redone(self):
+        """The install folder was updated by hand (git pull): nothing new to download, but the
+        image and the agent's instructions were made from an older version."""
+        inst = self.install(shallow=False)
+        machine = self.s.root / "Agent" / "machine.json"
+        machine.parent.mkdir(parents=True, exist_ok=True)
+        tree = self.s.git(inst, "rev-parse", "HEAD:container").stdout.strip()
+        machine.write_text(json.dumps({"installed_from": {"container": tree, "claude": "old"}}))
+        out = self.agent(inst, "--check").stdout
+        self.assertNotIn("image was built from an older version", out)
+        self.assertIn("instructions and skills are from an older version", out)
+        machine.write_text(json.dumps({"installed_from": {"container": "old", "claude": ""}}))
+        out = self.agent(inst, "--no-install").stdout
+        self.assertIn("image was built from an older version; it will be rebuilt", out)
+        self.assertNotIn("already up to date", out)
+        # Before this was tracked (no installed_from): rebuild once to be sure.
+        machine.write_text(json.dumps({"claude_code": "2.0.0"}))
+        self.assertIn("will be rebuilt", self.agent(inst, "--check").stdout)
 
     def test_shallow_clone_keeps_one_version(self):
         inst = self.install(shallow=True)
